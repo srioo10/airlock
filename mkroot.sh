@@ -1,0 +1,38 @@
+#!/bin/bash
+# Builds the guest's file system (an initramfs) from programs already installed on this machine.
+# usage: mkroot.sh out.img [extra program ...]
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd); out=$(realpath -m "$1"); shift
+root=$(mktemp -d); chmod 755 "$root"; trap 'rm -rf "$root"' EXIT
+mkdir -p "$root"/{usr/bin,usr/lib64,usr/lib,proc,sys,dev,tmp,run,etc,var,root,home/user,work}
+ln -s usr/bin "$root/bin"; ln -s usr/bin "$root/sbin"; ln -s usr/lib64 "$root/lib64"; ln -s usr/lib "$root/lib"; ln -s bin "$root/usr/sbin"
+libs() { { ldd "$1" 2>/dev/null || true; } | { grep -oE '/[^ ]+\.so[^ ]*' || true; } | while read -r l; do
+  [ -e "$root/usr/lib64/${l##*/}" ] || cp -L "$l" "$root/usr/lib64/${l##*/}"; done; }
+add() { local p; p=$(type -P "$1") || { echo "mkroot: $1 is not installed" >&2; return 1; }
+  [ -e "$root/usr/bin/${p##*/}" ] || { cp -L "$p" "$root/usr/bin/${p##*/}"; libs "$p"; }; }
+for b in python3 bash sh ls cat cp mv rm mkdir chmod ln env id uname date sleep echo head tail grep sed awk find sort wc tr cut base64 \
+         touch tar gzip ip curl "$@"; do add "$b"; done
+# Windows: Xvfb draws into memory, and the host shows that memory. Optional, taken from build/rpms if not installed.
+x=$(type -P Xvfb || true)
+if [ -z "$x" ] && rpm=$(ls "$here"/build/rpms/xorg-x11-server-Xvfb-*.rpm 2>/dev/null | head -1) && [ -n "$rpm" ]; then
+  mkdir -p "$here/build/x"; (cd "$here/build/x" && for r in ../rpms/*.rpm; do rpm2cpio "$r" | cpio -idum --quiet; done); x=$here/build/x/usr/bin/Xvfb
+fi
+if [ -n "$x" ]; then
+  cp -L "$x" "$root/usr/bin/Xvfb"; libs "$x"; add xkbcomp; mkdir -p "$root/usr/share/X11"; cp -rL /usr/share/X11/xkb "$root/usr/share/X11/"
+  for l in libX11.so.6 libXtst.so.6; do f=$(ldconfig -p | awk -v l=$l '$1==l{print $NF; exit}'); cp -L "$f" "$root/usr/lib64/"; libs "$f"; done
+  for a in mupdf xterm; do add $a 2>/dev/null || { [ -x "$here/build/x/usr/bin/$a" ] && cp "$here/build/x/usr/bin/$a" "$root/usr/bin/" && libs "$here/build/x/usr/bin/$a"; } || true; done
+fi
+v=$(python3 -c 'import sys; print("python%d.%d" % sys.version_info[:2])')
+std=$(python3 -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')
+mkdir -p "$root$std"
+tar -C "$std" --exclude=test --exclude=site-packages --exclude=idlelib --exclude=tkinter --exclude=ensurepip --exclude='config-*' \
+    --exclude='*.opt-[12].pyc' -cf - . | tar -C "$root$std" -xf -
+for so in "$std"/lib-dynload/*.so; do libs "$so"; done
+for l in libnss_files libnss_dns libresolv; do cp -L /usr/lib64/$l.so.2 "$root/usr/lib64/" 2>/dev/null || cp -L /lib/x86_64-linux-gnu/$l.so.2 "$root/usr/lib64/" 2>/dev/null || true; done
+printf 'root:x:0:0::/root:/bin/bash\nuser:x:1000:1000::/home/user:/bin/bash\ndisplay:x:1001:1001::/run/fb:/bin/false\n' > "$root/etc/passwd"
+printf 'root:x:0:\nuser:x:1000:\n' > "$root/etc/group"
+echo 'nameserver 10.0.0.1' > "$root/etc/resolv.conf"; echo '127.0.0.1 localhost airlock' > "$root/etc/hosts"
+printf 'passwd: files\ngroup: files\nhosts: files dns\n' > "$root/etc/nsswitch.conf"; echo airlock > "$root/etc/hostname"
+install -m755 "$here/guest/init.py" "$root/init"
+(cd "$root" && find . -print0 | cpio --null -o -H newc -R 0:0 --quiet | gzip -1) > "$out"
+echo "$out: $(du -h "$out" | cut -f1) ($v)"

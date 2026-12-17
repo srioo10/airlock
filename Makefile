@@ -1,0 +1,16 @@
+CFLAGS ?= -O2 -g -Wall -Wextra -Wno-missing-field-initializers -std=gnu11
+KERNEL ?= /lib/modules/$(shell uname -r)/vmlinuz
+
+all: build/vmm build/root.img
+
+build/vmm: vmm.c | build
+	$(CC) $(CFLAGS) -o $@ $<
+build/root.img: guest/init.py mkroot.sh | build
+	./mkroot.sh $@
+build:
+	mkdir -p build
+test: all
+	python3 -m unittest discover -s tests -v
+clean:
+	rm -rf build
+.PHONY: all test clean

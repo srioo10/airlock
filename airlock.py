@@ -1,0 +1,300 @@
+#!/usr/bin/env python3
+"""airlock: run something you don't trust in a throwaway Linux machine and see what it tried to do.
+
+    ./airlock.py ./exploit.py arg1 arg2
+    ./airlock.py --keep out/ -- bash -c 'curl http://example.com | sh'
+"""
+import argparse, base64, copy, fcntl, hashlib, json, os, re, secrets, shutil, socket, subprocess, struct, sys, tempfile, time
+from pathlib import Path
+
+import outside
+
+ROOT = Path(__file__).resolve().parent
+VMM, IMAGE, LINE_MAX, RUN_MAX = ROOT / "build/vmm", ROOT / "build/root.img", 32 << 20, 128 << 20
+KERNEL = os.environ.get("AIRLOCK_KERNEL", f"/lib/modules/{os.uname().release}/vmlinuz")
+
+
+class Machine:
+    """A booted Linux, frozen. Each World taken from it is an independent copy.
+
+    warm=True shares one machine between commands: the first call boots it, later calls start in milliseconds,
+    and it switches itself off after half an hour without use."""
+
+    def __init__(self, ram_mb=768, timeout=3600, warm=False, image=IMAGE):
+        self.proc = None
+        if not warm:
+            self.dir = tempfile.mkdtemp(prefix="airlock-"); self.sock = f"{self.dir}/0"
+            return self._boot(ram_mb, timeout, image)
+        stamp = hashlib.sha256(repr([(str(p), os.stat(p).st_mtime_ns) for p in (VMM, image, KERNEL)] + [ram_mb]).encode()).hexdigest()[:12]
+        self.dir = f"{os.environ.get('XDG_RUNTIME_DIR') or tempfile.gettempdir()}/airlock-{os.getuid()}-{stamp}"
+        os.makedirs(self.dir, 0o700, exist_ok=True)
+        if os.stat(self.dir).st_uid != os.getuid(): raise RuntimeError(f"{self.dir} belongs to someone else")
+        self.sock = f"{self.dir}/0"
+        with open(f"{self.dir}/lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if not self._alive(): self._boot(ram_mb, timeout, image, ["-w", "1800"])
+            self.proc = None                          # not ours to stop
+
+    def _alive(self):
+        try: pid = int(Path(f"{self.dir}/pid").read_text()); return os.path.exists(self.sock) and os.readlink(f"/proc/{pid}/exe") == str(VMM)
+        except (OSError, ValueError): return False
+
+    def _boot(self, ram_mb, timeout, image, extra=()):
+        Path(self.sock).unlink(missing_ok=True)
+        if not VMM.exists() or not Path(image).exists(): sys.exit("airlock: run `make` first")
+        with open(f"{self.dir}/console", "w+b") as log:
+            self.proc = subprocess.Popen([str(VMM), "-k", KERNEL, "-i", str(image), "-s", self.sock, "-m", str(ram_mb), "-t", str(timeout), *extra],
+                                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+            while not os.path.exists(self.sock):
+                if self.proc.poll() is not None:
+                    log.seek(0); raise RuntimeError("the machine did not boot:\n" + log.read().decode(errors="replace")[-2000:])
+                time.sleep(0.01)
+        Path(f"{self.dir}/pid").write_text(str(self.proc.pid))
+
+    def world(self): return World(self.sock, self.dir)
+
+    def close(self):
+        if self.proc: self.proc.kill(); self.proc.wait(); shutil.rmtree(self.dir, ignore_errors=True)
+
+    def __enter__(self): return self
+    def __exit__(self, *_): self.close()
+
+
+class World:
+    """One running copy. Iterate it for messages. After a 'frozen' message, fork() gives copies of that moment."""
+
+    def __init__(self, sock, tmp):
+        self.tmp, name = tmp, f"{tmp}/{secrets.token_hex(6)}"
+        self.next, self.shared = name, name + ".screen"
+        os.close(os.open(self.shared, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        self.s = socket.socket(socket.AF_UNIX)
+        for _ in range(400):                          # a machine that just froze may still be writing its state down
+            try: self.s.connect(sock); break
+            except (FileNotFoundError, ConnectionRefusedError): time.sleep(0.005)
+        else: os.unlink(self.shared); raise RuntimeError("no such machine")
+        self.f, self.budget = self.s.makefile("rb"), RUN_MAX
+        self.s.sendall(f"{self.next}\t{self.shared}\n".encode())
+
+    def send(self, **msg): self.s.sendall(json.dumps(msg).encode() + b"\n")
+
+    def order(self, argv=None, files=None, env=None, timeout=20):
+        """First message after a wake: fresh randomness, files to place, what to run."""
+        self.send(seed=secrets.token_hex(32), argv=argv, env=env or {}, timeout=timeout,
+                  files={k: base64.b64encode(v if isinstance(v, bytes) else v.encode()).decode() for k, v in (files or {}).items()})
+
+    def __iter__(self):
+        """The guest is hostile: stop at the first thing that is not a message of sane size."""
+        while self.budget > 0:
+            try: line = self.f.readline(LINE_MAX)
+            except (OSError, ValueError): return
+            self.budget -= len(line)
+            if not line.endswith(b"\n"): return
+            try: msg = json.loads(line)
+            except (ValueError, RecursionError): return
+            if not isinstance(msg, dict): return
+            yield msg
+
+    def fork(self): return World(self.next, self.tmp)
+
+    def close(self):
+        try: self.s.shutdown(socket.SHUT_RDWR)
+        except OSError: pass
+        self.s.close()
+        for p in (self.shared, self.next): Path(p).unlink(missing_ok=True)
+
+    def __enter__(self): return self
+    def __exit__(self, *_): self.close()
+
+
+def bait():
+    """Fake secrets, different in every run. If one leaves the machine, the program stole it."""
+    t = {"ssh key": secrets.token_hex(24), "aws key": "AKIA" + secrets.token_hex(8).upper(), "browser cookie": secrets.token_hex(16)}
+    files = {"/home/user/.ssh/id_rsa": f"-----BEGIN OPENSSH PRIVATE KEY-----\n{t['ssh key']}\n-----END OPENSSH PRIVATE KEY-----\n",
+             "/home/user/.aws/credentials": f"[default]\naws_access_key_id = {t['aws key']}\naws_secret_access_key = {secrets.token_hex(20)}\n",
+             "/home/user/.mozilla/firefox/p.default/cookies.txt": f"bank.example session={t['browser cookie']}\n"}
+    return t, files
+
+
+def encodings(secret):
+    """The shapes a secret may leave in. base64 depends on alignment, so cover all three."""
+    b = secret.encode()
+    out = {b, b[::-1], b.hex().encode(), b.hex().upper().encode(), secret.lower().encode(), secret.upper().encode()}
+    for pad in range(3):
+        for enc in (base64.b64encode, base64.urlsafe_b64encode):
+            e = enc(b"\0" * pad + b)
+            out.add(e[(0, 2, 3)[pad]:len(e) - 4])  # drop the characters that mix with neighbours
+    return {x for x in out if len(x) >= 12}
+
+
+def leaked(tokens, data):
+    from urllib.parse import unquote_to_bytes
+    seen = data + b"\0" + unquote_to_bytes(data) + b"\0" + re.sub(rb"\s", b"", data)
+    return [name for name, t in tokens.items() if any(e in seen for e in encodings(t))]
+
+
+def clean(text, limit=200):
+    """Guest text goes to a terminal: no escape codes, no line tricks."""
+    return "".join(c if c.isprintable() else "?" for c in str(text))[:limit]
+
+
+class Session:
+    """One program in one world, with checkpoints to go back to."""
+
+    def __init__(self, machine, argv, files, timeout=20, on_output=lambda b: None):
+        self.machine, self.argv, self.files, self.timeout, self.on_output = machine, argv, files, timeout, on_output
+        self.saved, self.frozen = [], []              # reports and worlds at each checkpoint
+        self.start()
+
+    def start(self):
+        self.tokens, baited = bait()
+        self.r = {"sent": [], "names": [], "events": [], "changed": {}, "deleted": [], "still_running": [], "hidden": [], "root": [],
+                  "code": None, "timed_out": False, "finished": False}
+        self.world = self.machine.world()
+        self.world.order(self.argv, {**baited, **self.files}, timeout=self.timeout)
+
+    def checkpoint(self): self.world.send(checkpoint=True)
+
+    def rewind(self):
+        """Throw the present away and continue from the last checkpoint, or from the beginning."""
+        self.world.close()
+        if not self.frozen: return self.start()
+        self.r = copy.deepcopy(self.saved[-1]); self.world = self.frozen[-1].fork(); self.world.order()
+
+    def handle(self, m):
+        """Take one message from the guest. Returns True when the run is over."""
+        kind, r = m.get("type"), self.r
+        if kind == "out": self.on_output(base64.b64decode(m["data"]))
+        elif kind == "dns": r["names"].append(str(m["name"]))
+        elif kind == "sent":
+            data = base64.b64decode(m["data"])
+            r["sent"].append({"to": f"{m['host']}:{m['port']}", "bytes": len(data), "stolen": leaked(self.tokens, data), "data": data})
+        elif kind == "frozen":
+            self.frozen.append(self.world); self.saved.append(copy.deepcopy(r)); self.world = self.world.fork(); self.world.order()
+        elif kind == "crash": r["error"] = str(m["error"])
+        elif kind == "done":
+            r.update({k: m[k] for k in ("events", "changed", "deleted", "still_running", "code", "timed_out")}, finished=True)
+            try: r.update(outside.compare(outside.processes(self.world.shared), set(m["pids"]), m["pid"]))
+            except (OSError, LookupError, ValueError, struct.error) as e: r["outside_error"] = str(e)
+            self.world.send(bye=True)
+            return True
+
+    def run(self):
+        """Without a window: handle messages until the end."""
+        world = None
+        while world is not self.world:                # a checkpoint swaps the world under us
+            world = self.world
+            for m in world:
+                try:
+                    if self.handle(m): return self.report()
+                except (KeyError, TypeError, ValueError): return self.report()      # malformed on purpose
+                if world is not self.world: break
+        return self.report()
+
+    def report(self):
+        r = self.r
+        r["stolen"] = sorted({s for x in r["sent"] for s in x["stolen"]} | set(leaked(self.tokens, " ".join(r["names"]).encode())))
+        return r
+
+    def close(self):
+        for w in [self.world, *reversed(self.frozen)]: w.close()
+
+    def __enter__(self): return self
+    def __exit__(self, *_): self.close()
+
+
+def inspect(machine, argv, files, timeout=20, on_output=lambda b: None):
+    with Session(machine, argv, files, timeout, on_output) as s: return s.run()
+
+
+AUTOSTART = re.compile(r"/(\.bashrc|\.bash_profile|\.profile|\.zshrc|config\.fish|authorized_keys)$|/\.config/(autostart|systemd)/|/(cron|init)\.d/|/crontab")
+
+
+def findings(r):
+    """(level, sentence) pairs, worst first."""
+    out = [("bad", f"sent your {s} out of the machine") for s in r["stolen"]]
+    out += [("bad", f"made itself start again later: {clean(p)}") for p in r["changed"] if AUTOSTART.search(p)]
+    if r["still_running"]: out.append(("bad", "left running in the background: " + ", ".join(clean(x, 60) for x in r["still_running"][:5])))
+    out += [("bad", f"hid a process from the machine's own list: {clean(p)}") for p in r["hidden"]]
+    out += [("bad", f"became root inside the machine: {clean(p)}") for p in r["root"]]
+    reads = [p for k, p in r["events"] if k == "read" and re.search(r"/\.(ssh|aws|mozilla|gnupg|netrc|config/gh)", p)]
+    out += [("warn", f"read {clean(p)} (a fake; yours was never there)") for p in reads]
+    out += [("warn", f"deleted {clean(p)}") for p in r["deleted"]]
+    out += [("note", f"sent {x['bytes']} bytes to {clean(x['to'])}") for x in r["sent"]]
+    out += [("note", f"looked up {clean(n)}") for n in r["names"]]
+    out += [("note", f"{'created' if c['new'] else 'changed'} {clean(p)}") for p, c in r["changed"].items() if not AUTOSTART.search(p)]
+    out += [("note", f"ran {clean(p)}") for k, p in r["events"] if k == "exec"][:15]
+    if not r["finished"]: out.insert(0, ("bad", "the machine stopped before it could report; treat this as hostile"))
+    return sorted(out, key=lambda f: ("bad", "warn", "note").index(f[0]))
+
+
+def keep(r, where):
+    """Copy changed files out. Names come from the guest, so pin them under `where`."""
+    where = Path(where).resolve(); n = 0
+    for path, c in r["changed"].items():
+        if c["data"] is None: continue
+        dst = (where / path.lstrip("/")).resolve()
+        if not dst.is_relative_to(where): continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(base64.b64decode(c["data"])); dst.chmod(0o600); n += 1
+    return n
+
+
+def command(target, args):
+    """Turn what the user typed into (argv, files, wants a window)."""
+    p = Path(target)
+    if not p.is_file(): return [target, *args], {}, target in ("xterm", "mupdf")
+    name = f"/work/{p.name}"
+    files = {name: p.read_bytes()}
+    head = files[name][:8]
+    if head.startswith(b"%PDF") or p.suffix.lower() in (".pdf", ".epub", ".xps", ".cbz", ".png", ".jpg", ".jpeg"): return ["mupdf", name, *args], files, True
+    if head.startswith((b"#!", b"\x7fELF")): return [name, *args], files, False
+    runner = {".py": ["python3"], ".sh": ["bash"]}.get(p.suffix)
+    if not runner: sys.exit(f"airlock: don't know how to open {p.name}; give a command instead, e.g. airlock.py --with {p.name} cat {p.name}")
+    return [*runner, name, *args], files, False
+
+
+def printable(b): return re.sub(r"[^\n\t\x20-\x7e\u00a0-\uffff]", "?", b.decode(errors="replace"))
+
+
+def show(r):
+    tty = sys.stdout.isatty()
+    mark = {"bad": "\033[31m!!\033[0m" if tty else "!!", "warn": "\033[33m !\033[0m" if tty else " !", "note": "  "}
+    print("\n--- what it did ---")
+    for level, text in findings(r) or [("note", "nothing outside its own memory")]: print(mark[level], text)
+    if "outside_error" in r: print(f"   (no outside view: {clean(r['outside_error'])})")
+    print(f"\nexit code {r['code']}{' (stopped: out of time)' if r['timed_out'] else ''}")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="airlock", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--window", action="store_true", help="show the program's window (automatic for PDFs and images)")
+    ap.add_argument("--keep", metavar="DIR", help="copy files it created or changed here, then burn")
+    ap.add_argument("--with", dest="extra", action="append", default=[], metavar="FILE", help="also place FILE in /work")
+    ap.add_argument("--timeout", type=int, help="seconds before it is stopped (default 20, with a window 3600)")
+    ap.add_argument("--json", action="store_true", help="print the report as JSON and burn")
+    ap.add_argument("--cold", action="store_true", help="boot a machine just for this run")
+    ap.add_argument("target"); ap.add_argument("args", nargs=argparse.REMAINDER)
+    a = ap.parse_args()
+    argv, files, window = command(a.target, a.args); window |= a.window
+    files.update({f"/work/{Path(f).name}": Path(f).read_bytes() for f in a.extra})
+    stream = sys.stderr if a.json else sys.stdout
+    on_output = lambda b: (stream.write(printable(b)), stream.flush())
+    with Machine(warm=not a.cold) as m, Session(m, argv, files, a.timeout or (3600 if window else 20), on_output) as s:
+        while True:
+            if window:
+                import window as w
+                r = w.run(s, Path(a.target).name)
+            else: r = s.run()
+            if a.json:
+                print(json.dumps({**r, "sent": [{**x, "data": base64.b64encode(x["data"]).decode()} for x in r["sent"]]}, indent=1)); break
+            show(r)
+            where = a.keep
+            choice = "" if where or not sys.stdin.isatty() else input("[k]eep files  [r]ewind  [b]urn it > ").strip().lower()[:1]
+            if choice == "r": s.rewind(); continue
+            if choice == "k": where = f"{Path(a.target).name}-kept"
+            if where: print(f"kept {keep(r, where)} files in {where}")
+            print("burned."); break
+    return 1 if any(level == "bad" for level, _ in findings(r)) else 0
+
+
+if __name__ == "__main__": sys.exit(main())
