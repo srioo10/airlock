@@ -68,6 +68,9 @@ A sandbox nobody has attacked is a guess, so `tests/hostile_init.py` is a guest 
 | Sending data forever | Cut off at 128 MB. |
 | A fork bomb | It froze the guest, and the host waited forever. Now the guest limits processes and the host has its own clock. |
 | Hiding a process from the report | Seen from outside. |
+| A root process left behind with no parent | Seen from outside. It used to be missed. Fixed. |
+| Hiding a change: setting a file's time back, swapping in a pipe, a 3 GB sparse file | All reported. Setting the time back and the huge file used to work. Fixed. |
+| Saying it is frozen when nobody asked, a zero-sized screen | Ignored. Both used to crash the host side. Fixed. |
 | Code running inside the hypervisor process itself | It can open `/dev/kvm` and its own run folder and nothing else. Starting a program, opening a connection or tracing another process kills it (Landlock and seccomp). |
 
 `make test` runs all of these.
