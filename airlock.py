@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3
 """airlock: run something you don't trust in a throwaway Linux machine and see what it tried to do.
 
     ./airlock.py ./exploit.py arg1 arg2

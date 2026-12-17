@@ -13,8 +13,11 @@ add() { local p; p=$(type -P "$1") || { echo "mkroot: $1 is not installed" >&2; 
   [ -e "$root/usr/bin/${p##*/}" ] || { cp -L "$p" "$root/usr/bin/${p##*/}"; libs "$p"; }; }
 for b in python3 bash sh ls cat cp mv rm mkdir chmod ln env id uname date sleep echo head tail grep sed awk find sort wc tr cut base64 \
          touch tar gzip ip curl "$@"; do add "$b"; done
-# Windows: Xvfb draws into memory, and the host shows that memory. Optional, taken from build/rpms if not installed.
+# Windows: Xvfb draws into memory, and the host shows that memory. Optional.
 x=$(type -P Xvfb || true)
+if [ -z "$x" ] && [ ! -d "$here/build/rpms" ] && type -P dnf >/dev/null; then       # Fedora: fetch them here, nothing is installed
+  mkdir -p "$here/build/rpms"; (cd "$here/build/rpms" && dnf -q download --arch x86_64 xorg-x11-server-Xvfb xterm) || true
+fi
 if [ -z "$x" ] && rpm=$(ls "$here"/build/rpms/xorg-x11-server-Xvfb-*.rpm 2>/dev/null | head -1) && [ -n "$rpm" ]; then
   mkdir -p "$here/build/x"; (cd "$here/build/x" && for r in ../rpms/*.rpm; do rpm2cpio "$r" | cpio -idum --quiet; done); x=$here/build/x/usr/bin/Xvfb
 fi
@@ -23,6 +26,7 @@ if [ -n "$x" ]; then
   for l in libX11.so.6 libXtst.so.6; do f=$(ldconfig -p | awk -v l=$l '$1==l{print $NF; exit}'); cp -L "$f" "$root/usr/lib64/"; libs "$f"; done
   for a in mupdf xterm; do add $a 2>/dev/null || { [ -x "$here/build/x/usr/bin/$a" ] && cp "$here/build/x/usr/bin/$a" "$root/usr/bin/" && libs "$here/build/x/usr/bin/$a"; } || true; done
 fi
+[ -n "$x" ] || echo "mkroot: no Xvfb, so programs run without windows. Install it (Debian and Ubuntu: apt install xvfb x11-xkb-utils) and run make again." >&2
 v=$(python3 -c 'import sys; print("python%d.%d" % sys.version_info[:2])')
 std=$(python3 -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')
 mkdir -p "$root$std"

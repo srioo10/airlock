@@ -10,7 +10,7 @@ build/root.img: guest/init.py mkroot.sh | build
 build:
 	mkdir -p build
 test: all
-	python3 -m unittest discover -s tests -v
+	/usr/bin/python3 -m unittest discover -s tests -v
 install: all
 	mkdir -p ~/.local/bin
 	ln -sf $(CURDIR)/airlock.py ~/.local/bin/airlock

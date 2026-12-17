@@ -26,7 +26,7 @@ The virtual machine is not QEMU or Docker. `vmm.c` is a small hypervisor in abou
 
 ## Use it
 
-You need Linux on x86-64 with KVM, a C compiler, Python 3.11 or newer, and GTK 4 for windows. `mkroot.sh` fills the guest from programs already on your machine and downloads a few Fedora packages for the window part. I have only tested it on Fedora 44.
+You need Linux on x86-64 with KVM, a C compiler, Python 3.11 or newer, and GTK 4 for windows. `mkroot.sh` fills the guest from programs already on your machine. Windows need Xvfb inside the guest; on Fedora the build fetches it into `build/` without installing anything. I have only tested it on Fedora 44.
 
 ```bash
 make && make install               # puts `airlock` in ~/.local/bin
