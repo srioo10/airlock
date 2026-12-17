@@ -41,5 +41,7 @@ if a == "ports":
     put(json.dumps(done).encode() + b"\n")
 if a == "flood":
     while True: put(b'{"type":"out","data":"' + b"A" * 1000000 + b'"}\n')
+if a == "fake-frozen": put(b'{"type":"frozen"}\n'); time.sleep(5)
+if a == "zero-screen": put(b'{"type":"ready","screen":{"w":0,"h":0,"stride":0,"offset":0}}\n'); time.sleep(30)
 if a == "silent": time.sleep(30)
 time.sleep(1); libc.reboot(0x1234567)

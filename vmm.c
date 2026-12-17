@@ -272,7 +272,7 @@ static void load_linux(const char *kernel, const char *initrd, const char *cmdli
     if (bp->hdr.header != 0x53726448 || !(bp->hdr.xloadflags & XLF_KERNEL_64)) die("not a 64-bit bzImage");
     size_t setup = ((bp->hdr.setup_sects ? bp->hdr.setup_sects : 4) + 1) * 512;
     size_t rd_at = (m.ram_size - rsize) & ~0xfffUL;
-    if (rsize > m.ram_size || setup > ksize || KERNEL + bp->hdr.init_size > rd_at) die("guest RAM is too small");
+    if (rsize > m.ram_size - KERNEL || setup > ksize || ksize - setup > rd_at - KERNEL || bp->hdr.init_size > rd_at - KERNEL) die("guest RAM is too small");
     memcpy(m.ram + KERNEL, k + setup, ksize - setup);
     memcpy(m.ram + rd_at, rd, rsize);
     strcpy((char *)m.ram + CMDLINE, cmdline);
@@ -378,6 +378,8 @@ static void copy_screen(void) {
     __atomic_add_fetch(&shared->frames, 1, __ATOMIC_RELEASE);
 }
 
+static timer_t screen_timer;
+
 static void open_shared(const char *path) {
     shared = NULL;
     if (!path[0]) return;
@@ -389,11 +391,10 @@ static void open_shared(const char *path) {
     shared->ram_addr = (uint64_t)m.ram;
     shared->ram_size = m.ram_size;
     shared->pid = getpid();
-    timer_t t;
     struct sigevent ev = {.sigev_notify = SIGEV_SIGNAL, .sigev_signo = SIGUSR1};
     struct itimerspec every = {{0, 33000000}, {0, 33000000}};
-    CHECK(timer_create(CLOCK_MONOTONIC, &ev, &t));
-    CHECK(timer_settime(t, 0, &every, NULL));
+    CHECK(timer_create(CLOCK_MONOTONIC, &ev, &screen_timer));
+    CHECK(timer_settime(screen_timer, 0, &every, NULL));
 }
 
 // If the guest ever breaks out of KVM into this process, this is what it finds: no files except
@@ -450,8 +451,10 @@ static int listen_on(const char *path) {
 static void freeze(char *path, size_t path_size) {
     if (!path[0]) _exit(0);                             // nobody asked for copies of this one
     save_state();
-    munmap(m.run, run_size);
-    m.run = NULL;
+    void *run = m.run;
+    m.run = NULL;                                       // a signal may arrive at any time and looks at this
+    munmap(run, run_size);
+    if (shared) timer_delete(screen_timer);
     close(m.vcpu);
     close(m.vm);
     alarm(0);

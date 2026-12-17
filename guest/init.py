@@ -4,7 +4,7 @@
 It talks to the host over the second serial port, one JSON object per line. The program under test runs
 as an ordinary user, with a fake home, a fake internet and kernel tracing on.
 """
-import base64, ctypes, fcntl, json, mmap, os, re, resource, select, socket, struct, subprocess, termios, threading, time, tty
+import base64, ctypes, fcntl, json, mmap, os, re, resource, select, signal, socket, stat, struct, subprocess, termios, threading, time, tty
 
 HOME, WORK, UID, DISPLAY_UID = "/home/user", "/work", 1000, 1001
 TRACE = "/sys/kernel/tracing"
@@ -163,8 +163,18 @@ def snapshot_files():
                 p = os.path.join(d, f)
                 try: st = os.lstat(p)
                 except OSError: continue
-                found[p] = (st.st_mtime_ns, st.st_size, st.st_ino)
+                found[p] = (st.st_ctime_ns, st.st_size, st.st_ino)      # a program can set mtime back, not ctime
     return found
+
+
+def read_file(path, limit):
+    """The contents, or None if it is too big. A program may have swapped in a pipe or a link, so look at what was really opened."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with open(fd, "rb") as f:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode): return b""
+        data = f.read(limit + 1) if st.st_size <= limit else None
+    return data if data is not None and len(data) <= limit else None
 
 
 # ---- screen and input: the host reads the frame buffer straight out of this machine's memory ----
@@ -278,13 +288,14 @@ def run(order):
             if os.stat(f"/proc/{d}").st_uid == UID and int(d) != p.pid:
                 left.append(open(f"/proc/{d}/cmdline").read().replace("\0", " ").strip())
         except OSError: pass
-    after, changed, size = snapshot_files(), {}, 0
+    os.kill(-1, signal.SIGSTOP)                            # hold everything still while we and the host look
+    after, changed, room = snapshot_files(), {}, 8 << 20
     for path, sig in after.items():
         if before.get(path) != sig:
-            try: data = open(path, "rb").read() if os.path.isfile(path) and not os.path.islink(path) else b""
-            except OSError: continue
-            size += len(data)
-            changed[path] = {"new": path not in before, "data": base64.b64encode(data).decode() if size < 8 << 20 else None}
+            try: data = read_file(path, room)
+            except OSError: data = b""
+            room -= len(data or b"")
+            changed[path] = {"new": path not in before, "data": None if data is None else base64.b64encode(data).decode()}
     send(type="done", code=None if timed_out else p.returncode, timed_out=timed_out, events=read_trace(p.pid),
          changed=changed, deleted=[x for x in before if x not in after], still_running=[x for x in left if x], pid=p.pid, pids=[int(d) for d in os.listdir("/proc") if d.isdigit()])
     select.select([wire], [], [], 5)                       # the host takes its own look before we switch off

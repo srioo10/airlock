@@ -18,6 +18,13 @@ def pixels(shared, info):
     return w, h, stride, shared[4096 + offset:4096 + offset + stride * h]
 
 
+def screen_info(s):
+    """The guest's description of its screen, or ValueError."""
+    info = {k: int(s[k]) for k in ("w", "h", "stride", "offset")}
+    if not (0 < info["w"] <= 4096 and 0 < info["h"] <= 4096): raise ValueError("impossible screen")
+    return info
+
+
 class Window:
     def __init__(self, session, title):
         self.s, self.title, self.info, self.seen, self.map, self.over = session, title, None, -1, None, False
@@ -62,9 +69,9 @@ class Window:
     def message(self, world, m):
         if world is not self.s.world or self.over: return        # from a past we left
         try:
-            if m and m.get("type") == "ready": self.info = {k: int(m["screen"][k]) for k in ("w", "h", "stride", "offset")}
+            if m and m.get("type") == "ready": self.info = screen_info(m["screen"])
             if m is None or self.s.handle(m): self.over = True; self.loop.quit()
-        except (KeyError, TypeError, ValueError): self.over = True; self.loop.quit()
+        except (KeyError, TypeError, ValueError, RuntimeError, OSError): self.over = True; self.loop.quit()
         if world is not self.s.world: self.win.set_title(f"{self.title} (airlock, checkpoint {len(self.s.frozen)})"); self.listen()
 
     def draw(self):
@@ -81,9 +88,14 @@ class Window:
                 self.pic.set_paintable(Gdk.MemoryTexture.new(w, h, Gdk.MemoryFormat.B8G8R8X8, GLib.Bytes.new(data), stride))
         return True
 
-    def checkpoint(self): self.s.checkpoint()
+    def checkpoint(self):
+        try: self.s.checkpoint()
+        except OSError: pass                                      # it is already gone
+
     def rewind(self): self.s.rewind(); self.listen()
-    def finish(self): self.send(finish=True)
+    def finish(self):
+        self.send(finish=True)
+        world = self.s.world; GLib.timeout_add_seconds(15, lambda: world.cut() and False)      # a guest that ignores us does not keep the window
 
 
 def run(session, title):

@@ -154,6 +154,7 @@ class Session:
     def __init__(self, machine, argv, files, timeout=20, on_output=lambda b: None):
         self.machine, self.argv, self.files, self.timeout, self.on_output = machine, argv, files, timeout, on_output
         self.saved, self.frozen = [], []              # reports and worlds at each checkpoint
+        self.asked = self.late = False
         self.start()
 
     def start(self):
@@ -163,7 +164,7 @@ class Session:
         self.world = self.machine.world()
         self.world.order(self.argv, {**baited, **self.files}, timeout=self.timeout)
 
-    def checkpoint(self): self.world.send(checkpoint=True)
+    def checkpoint(self): self.asked = True; self.world.send(checkpoint=True)
 
     def rewind(self):
         """Throw the present away and continue from the last checkpoint, or from the beginning."""
@@ -180,7 +181,9 @@ class Session:
             data = base64.b64decode(m["data"])
             r["sent"].append({"to": f"{m['host']}:{m['port']}", "bytes": len(data), "stolen": leaked(self.tokens, data), "data": data})
         elif kind == "frozen":
+            if not self.asked or len(self.frozen) >= 64: raise ValueError("a checkpoint nobody asked for")
             self.frozen.append(self.world); self.saved.append(copy.deepcopy(r)); self.world = self.world.fork(); self.world.order()
+            if self.late: self.world.cut()
         elif kind == "crash": r["error"] = clean(m["error"])
         elif kind == "done":
             check_report(m)
@@ -192,7 +195,8 @@ class Session:
 
     def run(self):
         """Without a window: handle messages until the end, or until our own clock says stop. The guest's clock is the guest's."""
-        stop = threading.Timer(self.timeout + 10, lambda: self.world.cut()); stop.daemon = True; stop.start()
+        def end(): self.late = True; self.world.cut()
+        stop = threading.Timer(self.timeout + 10, end); stop.daemon = True; stop.start()
         try: return self._run()
         finally: stop.cancel()
 
@@ -203,7 +207,7 @@ class Session:
             for m in world:
                 try:
                     if self.handle(m): return self.report()
-                except (KeyError, TypeError, ValueError): return self.report()      # malformed on purpose
+                except (KeyError, TypeError, ValueError, RuntimeError, OSError): return self.report()      # malformed on purpose
                 if world is not self.world: break
         return self.report()
 
@@ -240,6 +244,7 @@ def findings(r):
     out += [("note", f"looked up {clean(n)}") for n in r["names"]]
     out += [("note", f"{'created' if c['new'] else 'changed'} {clean(p)}") for p, c in r["changed"].items() if not AUTOSTART.search(p)]
     out += [("note", f"ran {clean(p)}") for k, p in r["events"] if k == "exec"][:15]
+    if "outside_error" in r: out.append(("bad", "no view from outside the machine, so a hidden process would not show"))
     if not r["finished"]: out.insert(0, ("bad", "the machine stopped before it could report; treat this as hostile"))
     return sorted(out, key=lambda f: ("bad", "warn", "note").index(f[0]))
 

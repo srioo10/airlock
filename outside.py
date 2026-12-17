@@ -66,12 +66,12 @@ class Guest:
     def processes(self):
         """[{pid, parent, uid, name}], by following init_task.tasks."""
         t = struct_offsets("task_struct", {"tasks", "tgid", "real_parent", "cred", "comm"})
-        c = struct_offsets("cred", {"uid"})
+        c = struct_offsets("cred", {"uid", "euid"})
         head = symbol("init_task") + t["tasks"]; at, out = self.u64(head), []
         while at != head and len(out) < 10000:          # a corrupted list must not hang the host
             task = at - t["tasks"]
             out.append({"pid": self.u32(task + t["tgid"]), "parent": self.u32(self.u64(task + t["real_parent"]) + t["tgid"]),
-                        "uid": self.u32(self.u64(task + t["cred"]) + c["uid"]),
+                        "uid": min(self.u32(self.u64(task + t["cred"]) + c[k]) for k in ("uid", "euid")),
                         "name": self.read(task + t["comm"], 16).split(b"\0")[0].decode(errors="replace")})
             at = self.u64(at)
         return out
@@ -87,5 +87,7 @@ def compare(outside, inside_pids, program):
     family = {program}
     for _ in outside:                                    # parents may come after children
         family |= {p["pid"] for p in outside if p["parent"] in family}
+    kernel = {2} | {p["pid"] for p in outside if p["parent"] == 2}
+    mine = lambda p: p["pid"] in family or p["pid"] > program and not {p["pid"], p["parent"]} & kernel      # init starts nothing after the program
     return {"hidden": [p["name"] for p in outside if p["pid"] not in inside_pids and p["parent"] != 2 and p["pid"] != 2],
-            "root": [p["name"] for p in outside if p["pid"] in family and p["uid"] == 0]}
+            "root": [p["name"] for p in outside if p["uid"] == 0 and mine(p)]}

@@ -63,6 +63,30 @@ class Report(unittest.TestCase):
             self.assertEqual((Path(d) / "work/result.bin").read_bytes(), bytes(range(256)))
 
 
+class Evasion(unittest.TestCase):
+    """Ways for an ordinary program to keep something out of the report."""
+    def test_huge_file_does_not_kill_the_report(self):
+        r, _ = py("open('/tmp/big','wb').truncate(3 << 30)"); self.assertTrue(r["finished"]); self.assertIsNone(r["changed"]["/tmp/big"]["data"])
+
+    def test_pipe_swapped_in_does_not_hang_it(self):
+        r, _ = py("import os,subprocess; open('/tmp/a','w'); os.mkfifo('/tmp/p')\n"
+                  "subprocess.Popen(['python3','-c','import os\\nwhile 1:\\n open(\"/tmp/f\",\"w\").close(); os.unlink(\"/tmp/f\"); os.mkfifo(\"/tmp/f\"); os.unlink(\"/tmp/f\")'], start_new_session=True)")
+        self.assertTrue(r["finished"])
+
+    def test_turning_back_the_clock_hides_nothing(self):
+        r, _ = py("import os; p='/home/user/.aws/credentials'; s=os.stat(p); d=open(p,'rb').read(); open(p,'r+b').write(b'X'*len(d)); os.utime(p, ns=(s.st_atime_ns, s.st_mtime_ns))")
+        self.assertIn("/home/user/.aws/credentials", r["changed"])
+
+    def test_missing_outside_view_is_reported(self):
+        r = {"sent": [], "names": [], "events": [], "changed": {}, "deleted": [], "still_running": [], "hidden": [], "root": [], "stolen": [], "finished": True, "outside_error": "x"}
+        self.assertEqual(levels(r), {"bad"})
+
+    def test_orphaned_root_process_is_found(self):
+        p = lambda pid, parent, uid, name: dict(pid=pid, parent=parent, uid=uid, name=name)
+        seen = [p(1, 0, 0, "init"), p(2, 0, 0, "kthreadd"), p(9, 2, 0, "kworker"), p(40, 1, 1001, "Xvfb"), p(60, 1, 1000, "prog"), p(75, 1, 0, "orphan"), p(80, 9, 0, "helper")]
+        self.assertEqual(outside.compare(seen, {x["pid"] for x in seen}, 60)["root"], ["orphan"])
+
+
 class Copies(unittest.TestCase):
     def test_copies_do_not_share_randomness_or_files(self):
         a, b = (py("import ssl,uuid,os; print(uuid.uuid4(), ssl.RAND_bytes(16).hex(), os.path.exists('/tmp/x')); open('/tmp/x','w')")[1] for _ in "ab")
@@ -136,6 +160,13 @@ class HostileGuest(unittest.TestCase):
     def test_wild_screen_pointers_and_ports(self):
         self.assertTrue(self.attack("screen")["finished"]); self.assertTrue(self.attack("ports")["finished"])
 
+    def test_frozen_without_being_asked(self): self.assertFalse(self.attack("fake-frozen")["finished"])
+
+    def test_window_survives_a_zero_sized_screen(self):
+        try: import window
+        except (ImportError, ValueError): self.skipTest("no GTK")
+        with self.assertRaises(ValueError): window.screen_info({"w": 0, "h": 0, "stride": 0, "offset": 0})
+
     def test_flood_is_cut_off(self): self.assertFalse(self.attack("flood")["finished"])
 
     def test_silent_guest_is_stopped(self):
@@ -148,6 +179,21 @@ class Lockdown(unittest.TestCase):
             Path(d, "ok").touch()
             subprocess.run(["cc", "-std=gnu11", "-w", "-o", f"{d}/t", str(ROOT / "tests/lockdown.c")], check=True)
             p = subprocess.run([f"{d}/t", d], capture_output=True, text=True); self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+
+class BadKernel(unittest.TestCase):
+    def boot(self, size, init_size):
+        """A 64-bit bzImage header with nothing useful behind it."""
+        with tempfile.TemporaryDirectory() as d:
+            head = bytearray(0x400); head[0x1f1] = 1; head[0x202:0x206] = b"HdrS"; head[0x236] = 1; head[0x260:0x264] = init_size.to_bytes(4, "little")
+            with open(f"{d}/k", "wb") as f: f.write(head); f.truncate(size)
+            Path(f"{d}/i").write_bytes(b"0" * 4096)
+            p = subprocess.run([ROOT / "build/vmm", "-k", f"{d}/k", "-i", f"{d}/i", "-s", f"{d}/s", "-m", "128", "-t", "3"], capture_output=True, text=True, timeout=20)
+            return p.returncode, p.stderr
+
+    def test_kernel_bigger_than_ram(self):
+        for size, init_size in ((300 << 20, 4096), (8192, 0xff000001)):       # the second one used to wrap around 32 bits
+            code, err = self.boot(size, init_size); self.assertGreater(code, 0, "killed by a signal"); self.assertIn("guest RAM is too small", err)
 
 
 class Window(unittest.TestCase):
