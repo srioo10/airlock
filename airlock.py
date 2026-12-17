@@ -4,7 +4,7 @@
     ./airlock.py ./exploit.py arg1 arg2
     ./airlock.py --keep out/ -- bash -c 'curl http://example.com | sh'
 """
-import argparse, base64, copy, fcntl, hashlib, json, os, re, secrets, shutil, socket, subprocess, struct, sys, tempfile, time
+import argparse, base64, copy, fcntl, hashlib, json, os, re, secrets, shutil, socket, subprocess, struct, sys, tempfile, threading, time
 from pathlib import Path
 
 import outside
@@ -96,10 +96,12 @@ class World:
 
     def fork(self): return World(self.next, self.tmp)
 
-    def close(self):
+    def cut(self):
         try: self.s.shutdown(socket.SHUT_RDWR)
         except OSError: pass
-        self.s.close()
+
+    def close(self):
+        self.cut(); self.s.close()
         for p in (self.shared, self.next): Path(p).unlink(missing_ok=True)
 
     def __enter__(self): return self
@@ -124,6 +126,15 @@ def encodings(secret):
             e = enc(b"\0" * pad + b)
             out.add(e[(0, 2, 3)[pad]:len(e) - 4])  # drop the characters that mix with neighbours
     return {x for x in out if len(x) >= 12}
+
+
+def check_report(m):
+    """Raise unless the final report has the right shape, so a lying guest can't crash the code that reads it."""
+    texts = lambda xs: isinstance(xs, list) and all(isinstance(x, str) for x in xs)
+    ok = (texts(m["deleted"]) and texts(m["still_running"]) and isinstance(m["changed"], dict) and isinstance(m["pids"], list) and isinstance(m["events"], list)
+          and all(texts(e) and len(e) == 2 for e in m["events"]) and all(type(p) is int for p in [m["pid"], *m["pids"]])
+          and all(isinstance(c, dict) and {"new", "data"} <= c.keys() and isinstance(c["data"], str | None) for c in m["changed"].values()))
+    if not ok: raise ValueError("bad report")
 
 
 def leaked(tokens, data):
@@ -170,8 +181,9 @@ class Session:
             r["sent"].append({"to": f"{m['host']}:{m['port']}", "bytes": len(data), "stolen": leaked(self.tokens, data), "data": data})
         elif kind == "frozen":
             self.frozen.append(self.world); self.saved.append(copy.deepcopy(r)); self.world = self.world.fork(); self.world.order()
-        elif kind == "crash": r["error"] = str(m["error"])
+        elif kind == "crash": r["error"] = clean(m["error"])
         elif kind == "done":
+            check_report(m)
             r.update({k: m[k] for k in ("events", "changed", "deleted", "still_running", "code", "timed_out")}, finished=True)
             try: r.update(outside.compare(outside.processes(self.world.shared), set(m["pids"]), m["pid"]))
             except (OSError, LookupError, ValueError, struct.error) as e: r["outside_error"] = str(e)
@@ -179,7 +191,12 @@ class Session:
             return True
 
     def run(self):
-        """Without a window: handle messages until the end."""
+        """Without a window: handle messages until the end, or until our own clock says stop. The guest's clock is the guest's."""
+        stop = threading.Timer(self.timeout + 10, lambda: self.world.cut()); stop.daemon = True; stop.start()
+        try: return self._run()
+        finally: stop.cancel()
+
+    def _run(self):
         world = None
         while world is not self.world:                # a checkpoint swaps the world under us
             world = self.world
@@ -232,10 +249,12 @@ def keep(r, where):
     where = Path(where).resolve(); n = 0
     for path, c in r["changed"].items():
         if c["data"] is None: continue
-        dst = (where / path.lstrip("/")).resolve()
-        if not dst.is_relative_to(where): continue
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_bytes(base64.b64decode(c["data"])); dst.chmod(0o600); n += 1
+        try:
+            dst = (where / path.lstrip("/")).resolve()
+            if not dst.is_relative_to(where): continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(base64.b64decode(c["data"], validate=True)); dst.chmod(0o600); n += 1
+        except (OSError, ValueError) as e: print(f"could not keep {clean(path)}: {clean(e)}", file=sys.stderr)      # e.g. /a and /a/b
     return n
 
 
@@ -253,7 +272,7 @@ def command(target, args):
     return [*runner, name, *args], files, False
 
 
-def printable(b): return re.sub(r"[^\n\t\x20-\x7e\u00a0-\uffff]", "?", b.decode(errors="replace"))
+def printable(b): return "".join(c if c.isprintable() or c in "\n\t" else "?" for c in b.decode(errors="replace"))
 
 
 def show(r):

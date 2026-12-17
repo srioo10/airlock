@@ -51,6 +51,11 @@ class Report(unittest.TestCase):
     def test_endless_program_is_stopped(self):
         r, _ = py("while True: pass", timeout=1); self.assertTrue(r["timed_out"] and r["finished"])
 
+    def test_fork_bomb_stays_inside(self):
+        t = time.monotonic(); r, _ = py("import os\nwhile True:\n  try: os.fork()\n  except OSError: pass", timeout=3)
+        self.assertLess(time.monotonic() - t, 25); self.assertIn("bad", levels(r))
+        self.assertEqual(py("print(1)")[1], "1\n")
+
     def test_files_come_back(self):
         r, _ = py("open('/work/result.bin','wb').write(bytes(range(256)))")
         with tempfile.TemporaryDirectory() as d:
@@ -108,7 +113,7 @@ class HostileGuest(unittest.TestCase):
     def attack(self, name): return airlock.inspect(self.m, [name], {})
 
     def test_malformed_messages(self):
-        for a in ("garbage", "deep", "types"):
+        for a in ("garbage", "deep", "types", "bad-report"):
             with self.subTest(a):
                 r = self.attack(a); self.assertFalse(r["finished"]); self.assertIn("hostile", airlock.findings(r)[0][1])
 
@@ -118,6 +123,12 @@ class HostileGuest(unittest.TestCase):
             airlock.keep(r, Path(d) / "kept")
             self.assertEqual(sorted(str(p.relative_to(d)) for p in Path(d).rglob("*") if p.is_file()), ["kept/ok.txt"])
         self.assertFalse(os.path.exists("/tmp/airlock-pwned"))
+
+    def test_impossible_files_are_skipped(self):
+        r = self.attack("clash")
+        with tempfile.TemporaryDirectory() as d: self.assertEqual(airlock.keep(r, d), 2)
+
+    def test_hidden_process_is_seen_from_outside(self): self.assertEqual(self.attack("hide")["hidden"], ["sleep"])
 
     def test_no_escape_codes_reach_the_terminal(self):
         self.assertNotIn("\x1b", "".join(t for _, t in airlock.findings(self.attack("terminal"))))

@@ -19,6 +19,13 @@ if a == "deep": put(b"[" * 200000 + b"\n")
 if a == "types": put(b'{"type":"sent","host":{},"port":[],"data":7}\n')
 if a == "escape-path":
     done["changed"] = {p: {"new": True, "data": "cHduZWQ="} for p in ("/../../../../tmp/airlock-pwned", "../../x", "/ok.txt")}; put(json.dumps(done).encode() + b"\n")
+if a == "bad-report":
+    done.update(changed=[1], deleted=7, events=[["read"]], pids="x"); put(json.dumps(done).encode() + b"\n")
+if a == "clash":
+    done["changed"] = {p: {"new": True, "data": d} for p, d in (("/a", "eA=="), ("/a/b", "eA=="), ("/c", "!"), ("/\0", "eA=="), ("/ok.txt", "eA=="))}; put(json.dumps(done).encode() + b"\n")
+if a == "hide":
+    if os.fork() == 0: os.setuid(1000); os.execv("/usr/bin/sleep", ["sleep", "9"])
+    time.sleep(0.3); done["pids"] = [1]; put(json.dumps(done).encode() + b"\n"); time.sleep(1)
 if a == "terminal": done["deleted"] = ["\x1b]0;pwned\x07\x1b[2J"]; put(json.dumps(done).encode() + b"\n")
 if a == "screen":
     for v in (0xffffffff, 0x7fffffff, 1 << 18, 0): outl(0x514, v)

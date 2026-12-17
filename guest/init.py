@@ -4,7 +4,7 @@
 It talks to the host over the second serial port, one JSON object per line. The program under test runs
 as an ordinary user, with a fake home, a fake internet and kernel tracing on.
 """
-import base64, ctypes, fcntl, json, mmap, os, re, select, socket, struct, subprocess, termios, threading, time, tty
+import base64, ctypes, fcntl, json, mmap, os, re, resource, select, socket, struct, subprocess, termios, threading, time, tty
 
 HOME, WORK, UID, DISPLAY_UID = "/home/user", "/work", 1000, 1001
 TRACE = "/sys/kernel/tracing"
@@ -188,6 +188,7 @@ class Screen:
         self.d = ctypes.c_void_p(self.d); self.root = ctypes.c_ulong(self.x.XDefaultRootWindow(self.d))
         self.handler = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)(lambda *_: 0)
         self.x.XSetErrorHandler(self.handler)           # windows vanish while we look at them
+        self.x.XAutoRepeatOff(self.d)                   # the host's desktop already repeats held keys
         self.sized = set(); self.share()
 
     def share(self):
@@ -248,21 +249,23 @@ def run(order):
     p = subprocess.Popen(order["argv"], cwd=WORK, env=env, user=UID, group=UID, extra_groups=[], start_new_session=True,
                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     os.set_blocking(p.stdout.fileno(), False)
-    total, ended, reading = 0, None, True
+    total, ended, reading, look = 0, None, True, 0
     while True:
         r, _, _ = select.select([wire] + [p.stdout] * reading, [], [], 0.02)
         if p.stdout in r:
             chunk = p.stdout.read(65536)
             if chunk == b"": reading = False
             elif chunk and total < 1 << 20: total += len(chunk); send(type="out", data=base64.b64encode(chunk).decode())
-        if wire in r:
-            msg = recv()
+        msg = {}
+        while wire in r or b"\n" in wire.b:                       # everything that has arrived, or keys lag and repeat
+            r, msg = [], recv()
             if msg.get("finish"): break
             if msg.get("checkpoint"):
                 send(type="frozen"); freeze()
                 reseed(recv()["seed"]); start = time.monotonic()
             elif screen: screen.input(msg)
-        if screen: screen.fill()
+        if msg.get("finish"): break
+        if screen and time.monotonic() > look: look = time.monotonic() + 0.1; screen.fill()
         if p.poll() is not None:
             if ended is None: ended = time.monotonic()
             if time.monotonic() - ended > 0.2: break          # let the fake internet finish reading
@@ -309,8 +312,10 @@ try:
                 s.b += c
             line, _, s.b = s.b.partition(b"\n"); return line
     wire = Lines(wire)
+    resource.setrlimit(resource.RLIMIT_NPROC, (256, 256))                 # inherited; root is exempt, a fork bomb is not
     threading.Thread(target=dns, daemon=True).start()
     for port in PORTS: threading.Thread(target=tcp, args=(port,), daemon=True).start()
+    os.sched_setscheduler(0, os.SCHED_RR | os.SCHED_RESET_ON_FORK, os.sched_param(1))      # a busy program can't starve us
     open("/run/airlock", "w").close()                                    # lets examples check where they are
     open(f"{TRACE}/buffer_size_kb", "w").write("8192")
     open(f"{TRACE}/events/sched/sched_process_fork/enable", "w").write("1"); trace_on()

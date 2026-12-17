@@ -11,6 +11,9 @@ build:
 	mkdir -p build
 test: all
 	python3 -m unittest discover -s tests -v
+install: all
+	mkdir -p ~/.local/bin
+	ln -sf $(CURDIR)/airlock.py ~/.local/bin/airlock
 clean:
 	rm -rf build
-.PHONY: all test clean
+.PHONY: all test install clean
