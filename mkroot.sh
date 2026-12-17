@@ -2,6 +2,7 @@
 # Builds the guest's file system (an initramfs) from programs already installed on this machine.
 # usage: mkroot.sh out.img [extra program ...]
 set -euo pipefail
+PATH=/usr/bin:/usr/sbin:/bin:/usr/local/bin       # system programs only, not wrappers from your shell
 here=$(cd "$(dirname "$0")" && pwd); out=$(realpath -m "$1"); shift
 root=$(mktemp -d); chmod 755 "$root"; trap 'rm -rf "$root"' EXIT
 mkdir -p "$root"/{usr/bin,usr/lib64,usr/lib,proc,sys,dev,tmp,run,etc,var,root,home/user,work}
