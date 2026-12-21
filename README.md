@@ -78,6 +78,8 @@ A sandbox nobody has attacked is a guess, so `tests/hostile_init.py` is a guest 
 | A root process left behind with no parent | Seen from outside. It used to be missed. Fixed. |
 | Hiding a change: setting a file's time back, swapping in a pipe, a 3 GB sparse file | All reported. Setting the time back and the huge file used to work. Fixed. |
 | Sending a secret packed or disguised: tar.gz, zip, xz, base64 twice, XOR, over HTTPS, after 1 MB of padding | Recognised. Only plain text, hex and one layer of base64 were, and `tar cz ~/.ssh \| curl` got past it. Fixed. |
+| Waiting until the fake server stops listening: a false `Content-Length`, a second request, a pause of a few seconds | Recorded. The server used to hang up after the first request or 2 quiet seconds, and whatever came next was lost. Now it listens until the run ends. |
+| Sending so much that the report never arrives | Big reports used to crawl over a serial port, and 7 MB was enough to time out. The host now reads them from guest memory. Over 8 MB per connection the report says that part of it went unchecked. |
 | Archives made to blow up when unpacked | Unpacking stops at 64 MB and 300 pieces. |
 | Saying it is frozen when nobody asked, a zero-sized screen | Ignored. Both used to crash the host side. Fixed. |
 | Code running inside the hypervisor process itself | It can open `/dev/kvm` and its own run folder and nothing else. Starting a program, opening a connection or tracing another process kills it (Landlock and seccomp). |
@@ -90,7 +92,7 @@ A sandbox nobody has attacked is a guess, so `tests/hostile_init.py` is a guest 
 - A program that becomes root inside the guest can lie in most of the report. Two things it can't fake are the outside process list and, as long as it uses the fake network, what left the machine.
 - A program can notice it is in Airlock and behave.
 - The fake internet answers only 16 common TCP ports and DNS. Other TCP ports are named in the report but not answered, and other UDP traffic isn't shown. A program that accepts only its own certificate won't talk to it, so you see where it connected and not what it wanted to send. A script that downloads a second stage gets a dummy page instead, so you see the attempt and not what would have come next.
-- Secrets are recognised through common archives and encodings and one-byte XOR. Real encryption inside the message hides them, and so does splitting one over several connections, but the report still shows how much was sent and where.
+- Secrets are recognised through common archives and encodings and one-byte XOR. Real encryption inside the message hides them, but the report still shows how much was sent and where.
 - No Windows programs, and no GPU or sound.
 
 [MIT licence](LICENSE).

@@ -61,6 +61,10 @@ class Guest:
         if pa + n > self.size: raise ValueError("outside guest RAM")
         self.mem.seek(self.base + pa); return self.mem.read(n)
 
+    def page(self, number):
+        if type(number) is not int or not 0 <= number < self.size >> 12: raise ValueError("outside guest RAM")
+        self.mem.seek(self.base + (number << 12)); return self.mem.read(4096)
+
     def u64(self, va): return struct.unpack("<Q", self.read(va, 8))[0]
     def u32(self, va): return struct.unpack("<I", self.read(va, 4))[0]
 

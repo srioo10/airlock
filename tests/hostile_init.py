@@ -17,6 +17,8 @@ done = {"type": "done", "events": [], "refused": [], "changed": {}, "deleted": [
 if a == "garbage": put(os.urandom(200000))
 if a == "deep": put(b"[" * 200000 + b"\n")
 if a == "types": put(b'{"type":"sent","host":{},"port":[],"data":7}\n')
+if a == "wild-pages":
+    put(b'{"pages":[1099511627776],"size":9}\n')
 if a == "escape-path":
     done["changed"] = {p: {"new": True, "data": "cHduZWQ="} for p in ("/../../../../tmp/airlock-pwned", "../../x", "/ok.txt")}; put(json.dumps(done).encode() + b"\n")
 if a == "bad-report":

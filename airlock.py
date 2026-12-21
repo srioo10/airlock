@@ -89,10 +89,19 @@ class World:
             except (OSError, ValueError): return
             self.budget -= len(line)
             if not line.endswith(b"\n"): return
-            try: msg = json.loads(line)
-            except (ValueError, RecursionError): return
+            try:
+                msg = json.loads(line)
+                if isinstance(msg, dict) and "pages" in msg: msg = json.loads(self.big(msg["pages"], msg["size"]))
+            except (ValueError, RecursionError, KeyError, TypeError, OSError, struct.error): return
             if not isinstance(msg, dict): return
             yield msg
+
+    def big(self, pages, size):
+        """A long message, which the guest leaves in its own memory for us to pick up."""
+        if not (type(size) is int and 0 < size <= min(LINE_MAX, self.budget) and len(pages) == (size + 4095) // 4096): raise ValueError("size")
+        self.budget -= size
+        g = outside.Guest(self.shared)
+        with g.mem: return b"".join(g.page(p) for p in pages)[:size]
 
     def fork(self): return World(self.next, self.tmp)
 
@@ -212,7 +221,7 @@ class Session:
         elif kind == "dns": r["names"].append(str(m["name"]))
         elif kind == "sent":
             data = base64.b64decode(m["data"])
-            r["sent"].append({"to": f"{m['host']}:{m['port']}", "bytes": len(data), "stolen": leaked(self.tokens, data), "data": data})
+            r["sent"].append({"to": f"{m['host']}:{m['port']}", "bytes": len(data), "stolen": leaked(self.tokens, data), "data": data, "full": m.get("full") is True})
         elif kind == "frozen":
             if not self.asked or len(self.frozen) >= 64: raise ValueError("a checkpoint nobody asked for")
             self.frozen.append(self.world); self.saved.append(copy.deepcopy(r)); self.world = self.world.fork(); self.world.order()
@@ -246,7 +255,8 @@ class Session:
 
     def report(self):
         r = self.r
-        r["stolen"] = sorted({s for x in r["sent"] for s in x["stolen"]} | set(leaked(self.tokens, " ".join(r["names"]).encode())))
+        together = b"".join(x["data"] for x in r["sent"])[:32 << 20] if len(r["sent"]) > 1 else b""      # a secret cut into pieces, one per connection
+        r["stolen"] = sorted({s for x in r["sent"] for s in x["stolen"]} | {s for d in (" ".join(r["names"]).encode(), together) for s in leaked(self.tokens, d)})
         return r
 
     def close(self):
@@ -274,6 +284,7 @@ def findings(r):
     out += [("warn", f"read {clean(p)} (a fake; yours was never there)") for p in reads]
     out += [("warn", f"deleted {clean(p)}") for p in r["deleted"]]
     out += [("note", f"sent {x['bytes']} bytes to {clean(x['to'])}") for x in r["sent"]]
+    out += [("bad", f"sent more to {clean(x['to'])} than fits in the report, so part of it went unchecked") for x in r["sent"] if x.get("full")]
     out += [("note", f"tried to reach {clean(x)}, where nothing answers") for x in r.get("refused", [])[:20]]
     out += [("note", f"looked up {clean(n)}") for n in r["names"]]
     out += [("note", f"{'created' if c['new'] else 'changed'} {clean(p)}") for p, c in r["changed"].items() if not AUTOSTART.search(p)]

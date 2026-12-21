@@ -25,9 +25,26 @@ def mount(kind, at, opts=""):
         raise OSError(ctypes.get_errno(), f"mount {at}")
 
 
+kept = []
+
+
 def send(**msg):
-    with wire_lock:
-        wire.write(json.dumps(msg).encode() + b"\n")
+    """The serial port moves about a megabyte a second, so a big message stays in memory and only its address goes out."""
+    line = json.dumps(msg).encode()
+    if len(line) > 1 << 16:
+        m = mmap.mmap(-1, len(line)); m[:] = line; kept.append(m)
+        line = json.dumps({"pages": pages_of(m, len(line)), "size": len(line)}).encode()
+    with wire_lock: wire.write(line + b"\n")
+
+
+def pages_of(m, size):
+    """Physical page numbers behind a mapping, pinned in memory."""
+    at = ctypes.addressof((ctypes.c_char * size).from_buffer(m))
+    for i in range(0, size, 4096): m[i] = m[i]           # fault every page in
+    libc.mlock(ctypes.c_void_p(at), ctypes.c_size_t(size))
+    n = (size + 4095) // 4096
+    with open("/proc/self/pagemap", "rb") as p:
+        p.seek(at // 4096 * 8); return [x & (1 << 55) - 1 for x in struct.unpack(f"<{n}Q", p.read(n * 8))]
 
 
 def recv():
@@ -124,30 +141,58 @@ def opened(c, ip):
     return base.wrap_socket(c, server_side=True)
 
 
-def serve_tcp(c):
-    ip, port = c.getsockname()
-    data = b""; c.settimeout(2)
-    try:
-        c = opened(c, ip)
-        while len(data) < 8 << 20:
-            chunk = c.recv(65536)
-            if not chunk: break
-            data += chunk
-            head, sep, body = data.partition(b"\r\n\r\n")
-            if sep:
-                m = re.search(rb"(?i)content-length: *(\d+)", head)
-                if len(body) >= (int(m[1]) if m else 0): break
-    except OSError: pass
-    send(type="sent", host=names.get(ip, ip), port=port, data=base64.b64encode(data).decode())
-    try:
-        if re.match(rb"[A-Z]+ \S+ HTTP/", data): c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-        c.close()
-    except OSError: pass
+class Flow:
+    """One connection. We answer, but never stop listening while the program could still send something."""
+    all, listeners, lock, got = [], [], threading.Lock(), 0
+
+    def __init__(self, c):
+        self.c, self.data, self.full = c, bytearray(), False
+        self.ip, self.port = c.getsockname(); Flow.all.append(self)
+
+    def read(self):
+        c, said_bye = self.c, False
+        def answer():                                             # "that was all from us": programs that wait for the end carry on
+            if re.match(rb"[A-Z]+ \S+ HTTP/", self.data): c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            socket.socket.shutdown(c, socket.SHUT_WR)
+        try:
+            c.settimeout(2)
+            try: self.c = c = opened(c, self.ip)
+            except TimeoutError: said_bye = True; answer()        # quiet so far; whatever comes later is still recorded
+            while True:
+                try: chunk = c.recv(65536)
+                except TimeoutError: chunk = None
+                if chunk == b"": break
+                if chunk:
+                    room = min((8 << 20) - len(self.data), (64 << 20) - Flow.got); self.full |= len(chunk) > room
+                    self.data += chunk[:max(room, 0)]; Flow.got += len(chunk)
+                if said_bye: continue
+                end = self.data.find(b"\r\n\r\n", 0, 65536) + 4; m = re.search(rb"(?i)content-length: *(\d{1,12})", self.data[:end]) if end > 3 else None
+                if chunk is None or end > 3 and len(self.data) - end >= (int(m[1]) if m else 0): said_bye = True; answer()
+        except OSError: pass
+        self.report()
+        try: c.close()
+        except OSError: pass
+
+    def report(self):
+        with Flow.lock:
+            if self not in Flow.all: return
+            Flow.all.remove(self)
+        send(type="sent", host=names.get(self.ip, self.ip), port=self.port, data=base64.b64encode(self.data).decode(), full=self.full)
+
+    @staticmethod
+    def waiting():
+        """Is there anything a program sent that we haven't read yet?"""
+        if select.select(Flow.listeners, [], [], 0)[0]: return True
+        for f in list(Flow.all):
+            try:
+                if struct.unpack("i", fcntl.ioctl(f.c.fileno(), termios.FIONREAD, b"\0" * 4))[0]: return True
+            except OSError: pass                                  # just closed, or wrapped in TLS
+        return False
 
 
 def tcp(port):
-    s = socket.create_server(("0.0.0.0", port), backlog=64)
-    while True: threading.Thread(target=serve_tcp, args=(s.accept()[0],), daemon=True).start()
+    s = socket.create_server(("0.0.0.0", port), backlog=64); Flow.listeners.append(s)
+    while True: threading.Thread(target=Flow(s.accept()[0]).read, daemon=True).start()
 
 
 def refused(text):
@@ -253,19 +298,9 @@ class Screen:
         self.map = mmap.mmap(f.fileno(), size); self.page = mmap.mmap(-1, 4096)
         head = struct.unpack(">25I", self.map[:100])     # XWD file header, big endian
         self.info = {"w": head[4], "h": head[5], "stride": head[12], "offset": head[0] + head[19] * 12}
-        frames = self.frames(self.map, size)
+        frames = pages_of(self.map, size)
         self.page[:4 + 4 * len(frames)] = struct.pack(f"<{len(frames) + 1}I", len(frames), *frames)
-        libc.iopl(3); outl(0x514, self.frames(self.page, 4096)[0])
-
-    @staticmethod
-    def frames(m, size):
-        """Physical frame numbers behind a mapping, pinned in memory."""
-        c = (ctypes.c_char * size).from_buffer(m); at = ctypes.addressof(c)
-        for i in range(0, size, 4096): m[i] = m[i]       # fault every page in
-        libc.mlock(ctypes.c_void_p(at), ctypes.c_size_t(size))
-        n = (size + 4095) // 4096
-        with open("/proc/self/pagemap", "rb") as p:
-            p.seek(at // 4096 * 8); return [x & (1 << 55) - 1 for x in struct.unpack(f"<{n}Q", p.read(n * 8))]
+        libc.iopl(3); outl(0x514, pages_of(self.page, 4096)[0])
 
     def input(self, msg):
         if "move" in msg: self.t.XTestFakeMotionEvent(self.d, 0, int(msg["move"][0]), int(msg["move"][1]), ctypes.c_ulong(0))
@@ -306,7 +341,7 @@ def run(order):
     p = subprocess.Popen(order["argv"], cwd=WORK, env=env, user=UID, group=UID, extra_groups=[], start_new_session=True,
                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     os.set_blocking(p.stdout.fileno(), False)
-    total, ended, reading, look = 0, None, True, 0
+    total, ended, reading, look, got, quiet = 0, None, True, 0, 0, 0
     while True:
         r, _, _ = select.select([wire] + [p.stdout] * reading, [], [], 0.02)
         if p.stdout in r:
@@ -324,8 +359,9 @@ def run(order):
         if msg.get("finish"): break
         if screen and time.monotonic() > look: look = time.monotonic() + 0.1; screen.fill()
         if p.poll() is not None:
-            if ended is None: ended = time.monotonic()
-            if time.monotonic() - ended > 0.2: break          # let the fake internet finish reading
+            now = time.monotonic(); ended = ended or now
+            if Flow.waiting() or Flow.got != got: got, quiet = Flow.got, now
+            if now - max(ended, quiet) > 0.2 or now - ended > 5: break      # let the fake internet finish reading
         if time.monotonic() - start > deadline: break
     timed_out = p.poll() is None
     open(f"{TRACE}/tracing_on", "w").write("0")
@@ -337,6 +373,9 @@ def run(order):
         except OSError: pass
     making.acquire()
     os.kill(-1, signal.SIGSTOP)                            # hold everything still while we and the host look
+    end = time.monotonic() + 3
+    while time.monotonic() < end and Flow.waiting(): time.sleep(0.02)
+    for f in list(Flow.all): f.report()                    # connections that are still open
     after, changed, room = snapshot_files(), {}, 8 << 20
     for path, sig in after.items():
         if before.get(path) != sig:
