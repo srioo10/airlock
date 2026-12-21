@@ -4,7 +4,7 @@
 It talks to the host over the second serial port, one JSON object per line. The program under test runs
 as an ordinary user, with a fake home, a fake internet and kernel tracing on.
 """
-import base64, ctypes, fcntl, json, mmap, os, re, resource, select, signal, socket, stat, struct, subprocess, termios, threading, time, tty
+import base64, ctypes, fcntl, json, mmap, os, re, resource, select, signal, socket, ssl, stat, struct, subprocess, termios, threading, time, tty
 
 HOME, WORK, UID, DISPLAY_UID = "/home/user", "/work", 1000, 1001
 TRACE = "/sys/kernel/tracing"
@@ -91,11 +91,45 @@ def dns():
         s.sendto(q[:2] + b"\x81\x80\0\1" + struct.pack(">H", bool(answer)) + b"\0\0\0\0" + q[12:i + 5] + answer, peer)
 
 
+CA, making, contexts = "/run/tls", threading.Lock(), {}
+
+
+def identity(name):
+    """A certificate for whatever name was asked for, signed by an authority that only this machine trusts, so encrypted connections open up too."""
+    name = name if re.fullmatch(r"[\w.:-]{1,64}", name or "") else "unknown"
+    with making:                                                         # the end of a run waits for this, or the helper would look like a stray root process
+        if name not in contexts:
+            kind = "IP" if re.fullmatch(r"[\d.]+", name) else "DNS"
+            subprocess.run(["/usr/bin/openssl", "req", "-x509", "-new", "-key", f"{CA}/site", "-CA", f"{CA}/ca", "-CAkey", f"{CA}/key", "-subj", f"/CN={name}", "-days", "30", "-addext", f"subjectAltName={kind}:{name}",
+                            "-out", f"{CA}/{len(contexts)}"], check=True, stderr=subprocess.DEVNULL)
+            x = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); x.load_cert_chain(f"{CA}/{len(contexts)}", f"{CA}/site"); contexts[name] = x
+        return contexts[name]
+
+
+def trust_ourselves():
+    os.makedirs(CA, 0o700, exist_ok=True); open(f"{CA}/conf", "w").write("[req]\ndistinguished_name=dn\n[dn]\n"); os.environ["OPENSSL_CONF"] = f"{CA}/conf"
+    for k in ("key", "site"): sh("/usr/bin/openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", f"{CA}/{k}")
+    sh("/usr/bin/openssl", "req", "-x509", "-new", "-key", f"{CA}/key", "-subj", "/CN=Airlock", "-days", "30", "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign", "-out", f"{CA}/ca")
+    for p in ("/etc/pki/tls/cert.pem", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt", ssl.get_default_verify_paths().openssl_cafile):
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "wb") as f: f.write(open(f"{CA}/ca", "rb").read())
+
+
+def opened(c, ip):
+    """The connection with its encryption taken off, if it has any and the program accepts our certificate."""
+    if not os.path.exists(f"{CA}/ca") or c.recv(1, socket.MSG_PEEK) != b"\x16": return c
+    base = identity(ip)
+    def pick(s, name, _): s.context = identity(name) if name else base
+    base.sni_callback = pick
+    return base.wrap_socket(c, server_side=True)
+
+
 def serve_tcp(c):
     ip, port = c.getsockname()
     data = b""; c.settimeout(2)
     try:
-        while len(data) < 262144:
+        c = opened(c, ip)
+        while len(data) < 8 << 20:
             chunk = c.recv(65536)
             if not chunk: break
             data += chunk
@@ -116,6 +150,15 @@ def tcp(port):
     while True: threading.Thread(target=serve_tcp, args=(s.accept()[0],), daemon=True).start()
 
 
+def refused(text):
+    """Connections to ports we don't listen on, from the kernel probe. The program and its children only, like the rest of the trace."""
+    out = []
+    for ip, port in re.findall(r"airlock_connect: .*ip=(\d+) port=(\d+)", text):
+        ip, port = socket.inet_ntoa(struct.pack("<I", int(ip))), socket.ntohs(int(port)); at = f"{names.get(ip, ip)}:{port}"
+        if port not in PORTS and port != 53 and at not in out: out.append(at)
+    return out[:200]
+
+
 PORTS = [21, 22, 25, 80, 443, 587, 1337, 3000, 4444, 5000, 6667, 8000, 8080, 8443, 9001, 31337]
 
 
@@ -125,6 +168,10 @@ def trace_on():
     for e in EVENTS:
         p = f"{TRACE}/events/syscalls/{e}/enable"
         if os.path.exists(p): open(p, "w").write("1")
+    try:
+        with open(f"{TRACE}/kprobe_events", "w") as f: f.write("p:airlock_connect tcp_v4_connect ip=+4(%si):u32 port=+2(%si):u16")
+        with open(f"{TRACE}/events/kprobes/airlock_connect/enable", "w") as f: f.write("1")
+    except OSError as e: print("airlock: this kernel can't show refused connections:", e)
 
 
 def read_trace(root_pid):
@@ -288,6 +335,7 @@ def run(order):
             if os.stat(f"/proc/{d}").st_uid == UID and int(d) != p.pid:
                 left.append(open(f"/proc/{d}/cmdline").read().replace("\0", " ").strip())
         except OSError: pass
+    making.acquire()
     os.kill(-1, signal.SIGSTOP)                            # hold everything still while we and the host look
     after, changed, room = snapshot_files(), {}, 8 << 20
     for path, sig in after.items():
@@ -296,7 +344,7 @@ def run(order):
             except OSError: data = b""
             room -= len(data or b"")
             changed[path] = {"new": path not in before, "data": None if data is None else base64.b64encode(data).decode()}
-    send(type="done", code=None if timed_out else p.returncode, timed_out=timed_out, events=read_trace(p.pid),
+    send(type="done", code=None if timed_out else p.returncode, timed_out=timed_out, events=read_trace(p.pid), refused=refused(open(f"{TRACE}/trace", errors="replace").read()),
          changed=changed, deleted=[x for x in before if x not in after], still_running=[x for x in left if x], pid=p.pid, pids=[int(d) for d in os.listdir("/proc") if d.isdigit()])
     select.select([wire], [], [], 5)                       # the host takes its own look before we switch off
 
@@ -324,6 +372,7 @@ try:
             line, _, s.b = s.b.partition(b"\n"); return line
     wire = Lines(wire)
     resource.setrlimit(resource.RLIMIT_NPROC, (256, 256))                 # inherited; root is exempt, a fork bomb is not
+    if os.path.exists("/usr/bin/openssl"): trust_ourselves()
     threading.Thread(target=dns, daemon=True).start()
     for port in PORTS: threading.Thread(target=tcp, args=(port,), daemon=True).start()
     os.sched_setscheduler(0, os.SCHED_RR | os.SCHED_RESET_ON_FORK, os.sched_param(1))      # a busy program can't starve us
@@ -333,10 +382,11 @@ try:
     open(f"{TRACE}/tracing_on", "w").write("0")
     subprocess.run(["/usr/bin/python3", "-c", "import json,socket,subprocess"], check=True)   # warm the page cache
     if os.path.exists("/usr/bin/Xvfb"): screen = Screen()
+    init_task = next((int(l.split()[0], 16) for l in open("/proc/kallsyms") if l.endswith(" init_task\n")), 0)      # the host's copy of this is often readable by root only
     time.sleep(0.3)
     freeze()
     order = recv(); reseed(order["seed"]); put_files(order.get("files", {}))
-    send(type="ready", screen=screen and screen.info)
+    send(type="ready", screen=screen and screen.info, init_task=init_task)      # sent before the program starts, so it can't have touched this
     run(order)
 except BaseException:
     import traceback

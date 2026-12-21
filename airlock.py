@@ -4,7 +4,7 @@
     ./airlock.py ./exploit.py arg1 arg2
     ./airlock.py --keep out/ -- bash -c 'curl http://example.com | sh'
 """
-import argparse, base64, copy, fcntl, hashlib, json, os, re, secrets, shutil, socket, subprocess, struct, sys, tempfile, threading, time
+import argparse, base64, bz2, copy, fcntl, hashlib, json, lzma, os, re, secrets, shutil, socket, subprocess, struct, sys, tempfile, threading, time, zlib
 from pathlib import Path
 
 import outside
@@ -110,10 +110,13 @@ class World:
 
 def bait():
     """Fake secrets, different in every run. If one leaves the machine, the program stole it."""
-    t = {"ssh key": secrets.token_hex(24), "aws key": "AKIA" + secrets.token_hex(8).upper(), "browser cookie": secrets.token_hex(16)}
+    t = {"ssh key": secrets.token_hex(24), "aws key": "AKIA" + secrets.token_hex(8).upper(), "browser cookie": secrets.token_hex(16),
+         "github token": "ghp_" + secrets.token_hex(18), "npm token": "npm_" + secrets.token_hex(18)}
     files = {"/home/user/.ssh/id_rsa": f"-----BEGIN OPENSSH PRIVATE KEY-----\n{t['ssh key']}\n-----END OPENSSH PRIVATE KEY-----\n",
              "/home/user/.aws/credentials": f"[default]\naws_access_key_id = {t['aws key']}\naws_secret_access_key = {secrets.token_hex(20)}\n",
-             "/home/user/.mozilla/firefox/p.default/cookies.txt": f"bank.example session={t['browser cookie']}\n"}
+             "/home/user/.mozilla/firefox/p.default/cookies.txt": f"bank.example session={t['browser cookie']}\n",
+             "/home/user/.config/gh/hosts.yml": f"github.com:\n    oauth_token: {t['github token']}\n",
+             "/home/user/.npmrc": f"//registry.npmjs.org/:_authToken={t['npm token']}\n"}
     return t, files
 
 
@@ -131,16 +134,45 @@ def encodings(secret):
 def check_report(m):
     """Raise unless the final report has the right shape, so a lying guest can't crash the code that reads it."""
     texts = lambda xs: isinstance(xs, list) and all(isinstance(x, str) for x in xs)
-    ok = (texts(m["deleted"]) and texts(m["still_running"]) and isinstance(m["changed"], dict) and isinstance(m["pids"], list) and isinstance(m["events"], list)
+    ok = (texts(m["refused"]) and texts(m["deleted"]) and texts(m["still_running"]) and isinstance(m["changed"], dict) and isinstance(m["pids"], list) and isinstance(m["events"], list)
           and all(texts(e) and len(e) == 2 for e in m["events"]) and all(type(p) is int for p in [m["pid"], *m["pids"]])
           and all(isinstance(c, dict) and {"new", "data"} <= c.keys() and isinstance(c["data"], str | None) for c in m["changed"].values()))
     if not ok: raise ValueError("bad report")
 
 
+UNPACKERS = ((rb"\x1f\x8b\x08", 0, lambda: zlib.decompressobj(31)), (rb"BZh[1-9]1AY", 0, bz2.BZ2Decompressor), (rb"\xfd7zXZ\0", 0, lambda: lzma.LZMADecompressor(memlimit=128 << 20)),
+             (rb"PK\x03\x04.{22}", 1, lambda: zlib.decompressobj(-15)), (rb"^\x78[\x01\x5e\x9c\xda]", 0, zlib.decompressobj))
+
+
+def layers(data, most=64 << 20):
+    """The data, then everything packed or encoded inside it, a few levels deep. It comes from the guest, so the total size and the number of pieces are capped."""
+    todo, pieces = [(data, 0)], 0
+    while todo and pieces < 300 and most > 0:
+        d, depth = todo.pop(0); pieces += 1; most -= len(d); yield d
+        if depth == 4: continue
+        for magic, is_zip, start in UNPACKERS:
+            for _, m in zip(range(20), re.finditer(magic, d, re.S)):
+                at = m.start()
+                if is_zip: at += 30 + sum(struct.unpack_from("<HH", d, at + 26))
+                try: out = start().decompress(d[at:], 8 << 20)
+                except (zlib.error, lzma.LZMAError, OSError, EOFError, ValueError): continue
+                if out: todo.append((out, depth + 1))
+        for _, m in zip(range(20), re.finditer(rb"[A-Za-z0-9+/_-]{24,}(?:\s{1,2}[A-Za-z0-9+/_-]{24,})*(?:\s{1,2}[A-Za-z0-9+/_-]+)?", d)):
+            run = re.sub(rb"\s", b"", m[0]).translate(bytes.maketrans(b"-_", b"+/"))
+            for skip in range(4 if depth < 2 else 1):       # something may be stuck to the front
+                part = run[skip:]; todo.append((base64.b64decode(part[:len(part) // 4 * 4]), depth + 1))
+            if re.fullmatch(rb"[0-9a-fA-F]+", run): todo.append((bytes.fromhex(run[:len(run) // 2 * 2].decode()), depth + 1))
+
+
 def leaked(tokens, data):
     from urllib.parse import unquote_to_bytes
-    seen = data + b"\0" + unquote_to_bytes(data) + b"\0" + re.sub(rb"\s", b"", data)
-    return [name for name, t in tokens.items() if any(e in seen for e in encodings(t))]
+    found = set(); shapes = {name: encodings(t) for name, t in tokens.items()}
+    for d in layers(data):
+        seen = d + b"\0" + unquote_to_bytes(d) + b"\0" + re.sub(rb"\s", b"", d)
+        found |= {name for name, es in shapes.items() if name not in found and any(e in seen for e in es)}
+    if len(data) <= 1 << 20:                          # scrambled with one repeated byte, the usual cheap trick
+        found |= {name for name, t in tokens.items() if name not in found and any(bytes(b ^ k for b in t.encode()) in data for k in range(1, 256))}
+    return [name for name in tokens if name in found]
 
 
 def clean(text, limit=200):
@@ -154,12 +186,12 @@ class Session:
     def __init__(self, machine, argv, files, timeout=20, on_output=lambda b: None):
         self.machine, self.argv, self.files, self.timeout, self.on_output = machine, argv, files, timeout, on_output
         self.saved, self.frozen = [], []              # reports and worlds at each checkpoint
-        self.asked = self.late = False
+        self.asked = self.late = False; self.init_task = 0
         self.start()
 
     def start(self):
         self.tokens, baited = bait()
-        self.r = {"sent": [], "names": [], "events": [], "changed": {}, "deleted": [], "still_running": [], "hidden": [], "root": [],
+        self.r = {"sent": [], "names": [], "events": [], "refused": [], "changed": {}, "deleted": [], "still_running": [], "hidden": [], "root": [],
                   "code": None, "timed_out": False, "finished": False}
         self.world = self.machine.world()
         self.world.order(self.argv, {**baited, **self.files}, timeout=self.timeout)
@@ -175,7 +207,8 @@ class Session:
     def handle(self, m):
         """Take one message from the guest. Returns True when the run is over."""
         kind, r = m.get("type"), self.r
-        if kind == "out": self.on_output(base64.b64decode(m["data"]))
+        if kind == "ready" and type(m.get("init_task")) is int: self.init_task = m["init_task"] & (1 << 64) - 1
+        elif kind == "out": self.on_output(base64.b64decode(m["data"]))
         elif kind == "dns": r["names"].append(str(m["name"]))
         elif kind == "sent":
             data = base64.b64decode(m["data"])
@@ -187,8 +220,8 @@ class Session:
         elif kind == "crash": r["error"] = clean(m["error"])
         elif kind == "done":
             check_report(m)
-            r.update({k: m[k] for k in ("events", "changed", "deleted", "still_running", "code", "timed_out")}, finished=True)
-            try: r.update(outside.compare(outside.processes(self.world.shared), set(m["pids"]), m["pid"]))
+            r.update({k: m[k] for k in ("events", "refused", "changed", "deleted", "still_running", "code", "timed_out")}, finished=True)
+            try: r.update(outside.compare(outside.processes(self.world.shared, self.init_task), set(m["pids"]), m["pid"]))
             except (OSError, LookupError, ValueError, struct.error) as e: r["outside_error"] = str(e)
             self.world.send(bye=True)
             return True
@@ -237,10 +270,11 @@ def findings(r):
     if r["still_running"]: out.append(("bad", "left running in the background: " + ", ".join(clean(x, 60) for x in r["still_running"][:5])))
     out += [("bad", f"hid a process from the machine's own list: {clean(p)}") for p in r["hidden"]]
     out += [("bad", f"became root inside the machine: {clean(p)}") for p in r["root"]]
-    reads = [p for k, p in r["events"] if k == "read" and re.search(r"/\.(ssh|aws|mozilla|gnupg|netrc|config/gh)", p)]
+    reads = [p for k, p in r["events"] if k == "read" and re.search(r"/\.(ssh|aws|mozilla|gnupg|netrc|npmrc|config/gh)", p)]
     out += [("warn", f"read {clean(p)} (a fake; yours was never there)") for p in reads]
     out += [("warn", f"deleted {clean(p)}") for p in r["deleted"]]
     out += [("note", f"sent {x['bytes']} bytes to {clean(x['to'])}") for x in r["sent"]]
+    out += [("note", f"tried to reach {clean(x)}, where nothing answers") for x in r.get("refused", [])[:20]]
     out += [("note", f"looked up {clean(n)}") for n in r["names"]]
     out += [("note", f"{'created' if c['new'] else 'changed'} {clean(p)}") for p, c in r["changed"].items() if not AUTOSTART.search(p)]
     out += [("note", f"ran {clean(p)}") for k, p in r["events"] if k == "exec"][:15]

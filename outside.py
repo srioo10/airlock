@@ -47,7 +47,8 @@ def symbol(name):
 
 
 class Guest:
-    def __init__(self, shared_file):
+    def __init__(self, shared_file, init_task=0):
+        self.init_task = init_task
         with open(shared_file, "rb") as f: self.base, self.size, self.pid = struct.unpack("<QQI", f.read(20))
         self.mem = open(f"/proc/{self.pid}/mem", "rb", buffering=0)
 
@@ -67,7 +68,7 @@ class Guest:
         """[{pid, parent, uid, name}], by following init_task.tasks."""
         t = struct_offsets("task_struct", {"tasks", "tgid", "real_parent", "cred", "comm"})
         c = struct_offsets("cred", {"uid", "euid"})
-        head = symbol("init_task") + t["tasks"]; at, out = self.u64(head), []
+        head = (self.init_task or symbol("init_task")) + t["tasks"]; at, out = self.u64(head), []
         while at != head and len(out) < 10000:          # a corrupted list must not hang the host
             task = at - t["tasks"]
             out.append({"pid": self.u32(task + t["tgid"]), "parent": self.u32(self.u64(task + t["real_parent"]) + t["tgid"]),
@@ -77,8 +78,8 @@ class Guest:
         return out
 
 
-def processes(shared_file):
-    g = Guest(shared_file)
+def processes(shared_file, init_task=0):
+    g = Guest(shared_file, init_task)
     with g.mem: return g.processes()
 
 

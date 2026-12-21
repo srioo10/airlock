@@ -26,7 +26,14 @@ The virtual machine is not QEMU or Docker. `vmm.c` is a small hypervisor in abou
 
 ## Use it
 
-You need Linux on x86-64 with KVM, a C compiler, Python 3.11 or newer, and GTK 4 for windows. `mkroot.sh` fills the guest from programs already on your machine. Windows need Xvfb inside the guest; on Fedora the build fetches it into `build/` without installing anything. I have only tested it on Fedora 44.
+You need Linux on x86-64 with KVM, a C compiler, Python 3.11 or newer, and GTK 4 for windows. `mkroot.sh` fills the guest from programs already on your machine. Windows need Xvfb inside the guest; on Fedora the build fetches it into `build/` without installing anything. It is made for Fedora 44, and the tests also pass with Ubuntu 24.04's programs (in a container, on Fedora's kernel). Ubuntu needs a few packages first, and a readable copy of the kernel:
+
+```bash
+sudo apt install gcc make python3 cpio curl openssl xvfb x11-xkb-utils libxtst6 xterm python3-gi gir1.2-gtk-4.0
+sudo install -m644 /boot/vmlinuz-$(uname -r) ~/vmlinuz && export AIRLOCK_KERNEL=~/vmlinuz
+```
+
+PDFs don't open on Ubuntu, because its mupdf needs OpenGL.
 
 ```bash
 make && make install               # puts `airlock` in ~/.local/bin
@@ -51,7 +58,7 @@ The window is only pixels. The hypervisor copies the guest's screen out of its m
 
 1. **Freeze.** The guest boots, starts its services and writes to one I/O port. The hypervisor saves the CPU state and waits on a socket.
 2. **Fork.** Each run is a `fork()` of that process. Guest memory is copy-on-write, so a copy costs almost nothing until it changes something. Every copy gets new random numbers first; otherwise two runs would make the same keys.
-3. **Fake internet.** Every address in the world routes back into the guest. A small DNS server answers any name, and listeners on common ports record what they are sent. Nothing reaches your network, because the machine has no network card.
+3. **Fake internet.** Every address in the world routes back into the guest. A small DNS server answers any name, and listeners on common ports record what they are sent. Encrypted connections are opened too: the guest trusts a certificate authority made at boot, so `https://` works and the report sees inside it. Connections to any other port are listed as tried. Nothing reaches your network, because the machine has no network card.
 4. **Watch.** The kernel's tracer reports the files opened, programs started and files deleted by the program and its children.
 5. **Look from outside.** The host also reads the guest's process list straight out of its memory, using the kernel's own type information. If the machine's own list leaves a process out, the report says so.
 
@@ -70,6 +77,8 @@ A sandbox nobody has attacked is a guess, so `tests/hostile_init.py` is a guest 
 | Hiding a process from the report | Seen from outside. |
 | A root process left behind with no parent | Seen from outside. It used to be missed. Fixed. |
 | Hiding a change: setting a file's time back, swapping in a pipe, a 3 GB sparse file | All reported. Setting the time back and the huge file used to work. Fixed. |
+| Sending a secret packed or disguised: tar.gz, zip, xz, base64 twice, XOR, over HTTPS, after 1 MB of padding | Recognised. Only plain text, hex and one layer of base64 were, and `tar cz ~/.ssh \| curl` got past it. Fixed. |
+| Archives made to blow up when unpacked | Unpacking stops at 64 MB and 300 pieces. |
 | Saying it is frozen when nobody asked, a zero-sized screen | Ignored. Both used to crash the host side. Fixed. |
 | Code running inside the hypervisor process itself | It can open `/dev/kvm` and its own run folder and nothing else. Starting a program, opening a connection or tracing another process kills it (Landlock and seccomp). |
 
@@ -80,8 +89,8 @@ A sandbox nobody has attacked is a guess, so `tests/hostile_init.py` is a guest 
 - **Don't use it for live malware.** A bug in KVM itself would get past everything here, and I am one person testing my own code.
 - A program that becomes root inside the guest can lie in most of the report. Two things it can't fake are the outside process list and, as long as it uses the fake network, what left the machine.
 - A program can notice it is in Airlock and behave.
-- The fake internet answers only common ports, and it can't see inside encrypted connections. A script that downloads a second stage gets a dummy page instead, so you see the attempt and not what would have come next.
-- Secrets are recognised as plain text, hex, base64, reversed or URL-encoded. Real encryption hides them, but the report still shows how much was sent and where.
+- The fake internet answers only 16 common TCP ports and DNS. Other TCP ports are named in the report but not answered, and other UDP traffic isn't shown. A program that accepts only its own certificate won't talk to it, so you see where it connected and not what it wanted to send. A script that downloads a second stage gets a dummy page instead, so you see the attempt and not what would have come next.
+- Secrets are recognised through common archives and encodings and one-byte XOR. Real encryption inside the message hides them, and so does splitting one over several connections, but the report still shows how much was sent and where.
 - No Windows programs, and no GPU or sound.
 
 [MIT licence](LICENSE).

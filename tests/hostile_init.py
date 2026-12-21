@@ -13,7 +13,7 @@ time.sleep(0.5); outb(0x510, 1)
 line = b""
 while not line.endswith(b"\n"): line += os.read(wire, 65536)
 a = json.loads(line)["argv"][0]
-done = {"type": "done", "events": [], "changed": {}, "deleted": [], "still_running": [], "code": 0, "timed_out": False, "pids": [], "pid": 1}
+done = {"type": "done", "events": [], "refused": [], "changed": {}, "deleted": [], "still_running": [], "code": 0, "timed_out": False, "pids": [], "pid": 1}
 if a == "garbage": put(os.urandom(200000))
 if a == "deep": put(b"[" * 200000 + b"\n")
 if a == "types": put(b'{"type":"sent","host":{},"port":[],"data":7}\n')

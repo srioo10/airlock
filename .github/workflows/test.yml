@@ -1,0 +1,15 @@
+name: test
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: let this user start virtual machines
+        run: sudo chmod 666 /dev/kvm
+      - run: sudo apt-get update && sudo apt-get install -y cpio curl openssl xvfb x11-xkb-utils libxtst6 xterm mupdf python3-gi gir1.2-gtk-4.0
+      - name: a copy of the kernel we can read
+        run: sudo install -m644 /boot/vmlinuz-$(uname -r) /tmp/vmlinuz && sudo chmod 644 /boot/System.map-$(uname -r)
+      - run: AIRLOCK_KERNEL=/tmp/vmlinuz make test
