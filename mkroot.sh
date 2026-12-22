@@ -20,12 +20,12 @@ x=$(type -P Xvfb || true)
 if [ -z "$x" ] && [ ! -d "$here/build/rpms" ] && type -P dnf >/dev/null; then       # Fedora: fetch them here, nothing is installed
   mkdir -p "$here/build/rpms"; (cd "$here/build/rpms" && dnf -q download --arch x86_64 xorg-x11-server-Xvfb xterm) || true
 fi
-if [ -z "$x" ] && rpm=$(ls "$here"/build/rpms/xorg-x11-server-Xvfb-*.rpm 2>/dev/null | head -1) && [ -n "$rpm" ]; then
+if [ -z "$x" ] && rpm=$(ls "$here"/build/rpms/xorg-x11-server-Xvfb-*.rpm 2>/dev/null | sed -n 1p) && [ -n "$rpm" ]; then
   mkdir -p "$here/build/x"; (cd "$here/build/x" && for r in ../rpms/*.rpm; do rpm2cpio "$r" | cpio -idum --quiet; done); x=$here/build/x/usr/bin/Xvfb
 fi
 if [ -n "$x" ]; then
   cp -L "$x" "$root/usr/bin/Xvfb"; libs "$x"; add xkbcomp; mkdir -p "$root/usr/share/X11"; cp -rL /usr/share/X11/xkb "$root/usr/share/X11/"
-  for l in libX11.so.6 libXtst.so.6; do f=$(ldconfig -p | awk -v l=$l '$1==l{print $NF; exit}'); [ -n "$f" ] || { echo "mkroot: windows need $l (Debian and Ubuntu: apt install libxtst6)" >&2; exit 1; }; cp -L "$f" "$root/usr/lib64/"; libs "$f"; done
+  for l in libX11.so.6 libXtst.so.6; do f=$(ldconfig -p | awk -v l=$l '$1==l && !n++{print $NF}'); [ -n "$f" ] || { echo "mkroot: windows need $l (Debian and Ubuntu: apt install libxtst6)" >&2; exit 1; }; cp -L "$f" "$root/usr/lib64/"; libs "$f"; done
   for a in mupdf xterm; do
     p=$(type -P $a || true); [ -n "$p" ] && [ "$(head -c2 "$p")" = '#!' ] && { echo "mkroot: $a here is only a script that needs OpenGL, so it is left out and $([ $a = mupdf ] && echo PDFs || echo it) won't open." >&2; continue; }
     add $a 2>/dev/null || { [ -x "$here/build/x/usr/bin/$a" ] && cp "$here/build/x/usr/bin/$a" "$root/usr/bin/" && libs "$here/build/x/usr/bin/$a"; } || true; done
@@ -42,6 +42,6 @@ printf 'root:x:0:0::/root:/bin/bash\nuser:x:1000:1000::/home/user:/bin/bash\ndis
 printf 'root:x:0:\nuser:x:1000:\n' > "$root/etc/group"
 echo 'nameserver 10.0.0.1' > "$root/etc/resolv.conf"; echo '127.0.0.1 localhost airlock' > "$root/etc/hosts"
 printf 'passwd: files\ngroup: files\nhosts: files dns\n' > "$root/etc/nsswitch.conf"; echo airlock > "$root/etc/hostname"
-install -m755 "$here/guest/init.py" "$root/init"
+install -m755 "$here/guest/init.py" "$root/init"; install -Dm644 "$here/guest/internet.py" "$root/usr/lib/airlock/internet.py"
 (cd "$root" && find . -print0 | cpio --null -o -H newc -R 0:0 --quiet | gzip -1) > "$out"
 echo "$out: $(du -h "$out" | cut -f1) ($v)"

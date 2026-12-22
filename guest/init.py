@@ -4,19 +4,18 @@
 It talks to the host over the second serial port, one JSON object per line. The program under test runs
 as an ordinary user, with a fake home, a fake internet and kernel tracing on.
 """
-import base64, ctypes, fcntl, json, mmap, os, re, resource, select, signal, socket, ssl, stat, struct, subprocess, termios, threading, time, tty
+import base64, ctypes, fcntl, json, mmap, os, re, resource, select, signal, stat, struct, subprocess, sys, termios, threading, time, tty
+
+sys.path.insert(0, "/usr/lib/airlock")
+import internet
 
 HOME, WORK, UID, DISPLAY_UID = "/home/user", "/work", 1000, 1001
 TRACE = "/sys/kernel/tracing"
-EVENTS = {"sys_enter_openat": "open", "sys_enter_open": "open", "sys_enter_execve": "exec", "sys_enter_unlinkat": "delete",
-          "sys_enter_unlink": "delete", "sys_enter_renameat2": "rename", "sys_enter_rename": "rename", "sys_enter_connect": "connect",
-          "sys_enter_ptrace": "ptrace"}
+EVENTS = {"sys_enter_openat": "open", "sys_enter_openat2": "open", "sys_enter_open": "open", "sys_enter_execve": "exec", "sys_enter_unlinkat": "delete",
+          "sys_enter_unlink": "delete", "sys_enter_renameat2": "rename", "sys_enter_rename": "rename", "sys_enter_ptrace": "ptrace"}
 NOISE = re.compile(r"^(/usr/(lib|lib64|share|bin)/|/lib|/etc/(ld\.so|nsswitch|passwd|group|host|resolv|localtime)|/proc/|/sys/|/dev/(null|urandom|tty)|/$)")
 libc = ctypes.CDLL(None, use_errno=True)
 wire_lock = threading.Lock()
-
-
-def sh(*a): subprocess.run(a, check=True)
 
 
 def mount(kind, at, opts=""):
@@ -86,137 +85,12 @@ def put_files(files):
         os.chown(path, UID, UID)
 
 
-# ---- fake internet: every address is local, every name resolves, every byte is reported to the host ----
-
-names = {}   # fake ip -> name the program asked for
-
-
-def dns():
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("0.0.0.0", 53))
-    while True:
-        q, peer = s.recvfrom(1500)
-        try:
-            i, labels = 12, []
-            while q[i]: labels.append(q[i + 1:i + 1 + q[i]].decode("latin1")); i += q[i] + 1
-            name, qtype = ".".join(labels), struct.unpack(">H", q[i + 1:i + 3])[0]
-        except (IndexError, struct.error): continue
-        ip = next((k for k, v in names.items() if v == name), None)
-        if not ip:
-            ip = f"198.18.{len(names) // 250}.{len(names) % 250 + 1}"; names[ip] = name
-            send(type="dns", name=name)
-        answer = b"\xc0\x0c\0\1\0\1\0\0\0\x3c\0\4" + socket.inet_aton(ip) if qtype == 1 else b""
-        s.sendto(q[:2] + b"\x81\x80\0\1" + struct.pack(">H", bool(answer)) + b"\0\0\0\0" + q[12:i + 5] + answer, peer)
-
-
-CA, making, contexts = "/run/tls", threading.Lock(), {}
-
-
-def identity(name):
-    """A certificate for whatever name was asked for, signed by an authority that only this machine trusts, so encrypted connections open up too."""
-    name = name if re.fullmatch(r"[\w.:-]{1,64}", name or "") else "unknown"
-    with making:                                                         # the end of a run waits for this, or the helper would look like a stray root process
-        if name not in contexts:
-            kind = "IP" if re.fullmatch(r"[\d.]+", name) else "DNS"
-            subprocess.run(["/usr/bin/openssl", "req", "-x509", "-new", "-key", f"{CA}/site", "-CA", f"{CA}/ca", "-CAkey", f"{CA}/key", "-subj", f"/CN={name}", "-days", "30", "-addext", f"subjectAltName={kind}:{name}",
-                            "-out", f"{CA}/{len(contexts)}"], check=True, stderr=subprocess.DEVNULL)
-            x = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); x.load_cert_chain(f"{CA}/{len(contexts)}", f"{CA}/site"); contexts[name] = x
-        return contexts[name]
-
-
-def trust_ourselves():
-    os.makedirs(CA, 0o700, exist_ok=True); open(f"{CA}/conf", "w").write("[req]\ndistinguished_name=dn\n[dn]\n"); os.environ["OPENSSL_CONF"] = f"{CA}/conf"
-    for k in ("key", "site"): sh("/usr/bin/openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", f"{CA}/{k}")
-    sh("/usr/bin/openssl", "req", "-x509", "-new", "-key", f"{CA}/key", "-subj", "/CN=Airlock", "-days", "30", "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign", "-out", f"{CA}/ca")
-    for p in ("/etc/pki/tls/cert.pem", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt", ssl.get_default_verify_paths().openssl_cafile):
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "wb") as f: f.write(open(f"{CA}/ca", "rb").read())
-
-
-def opened(c, ip):
-    """The connection with its encryption taken off, if it has any and the program accepts our certificate."""
-    if not os.path.exists(f"{CA}/ca") or c.recv(1, socket.MSG_PEEK) != b"\x16": return c
-    base = identity(ip)
-    def pick(s, name, _): s.context = identity(name) if name else base
-    base.sni_callback = pick
-    return base.wrap_socket(c, server_side=True)
-
-
-class Flow:
-    """One connection. We answer, but never stop listening while the program could still send something."""
-    all, listeners, lock, got = [], [], threading.Lock(), 0
-
-    def __init__(self, c):
-        self.c, self.data, self.full = c, bytearray(), False
-        self.ip, self.port = c.getsockname(); Flow.all.append(self)
-
-    def read(self):
-        c, said_bye = self.c, False
-        def answer():                                             # "that was all from us": programs that wait for the end carry on
-            if re.match(rb"[A-Z]+ \S+ HTTP/", self.data): c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-            socket.socket.shutdown(c, socket.SHUT_WR)
-        try:
-            c.settimeout(2)
-            try: self.c = c = opened(c, self.ip)
-            except TimeoutError: said_bye = True; answer()        # quiet so far; whatever comes later is still recorded
-            while True:
-                try: chunk = c.recv(65536)
-                except TimeoutError: chunk = None
-                if chunk == b"": break
-                if chunk:
-                    room = min((8 << 20) - len(self.data), (64 << 20) - Flow.got); self.full |= len(chunk) > room
-                    self.data += chunk[:max(room, 0)]; Flow.got += len(chunk)
-                if said_bye: continue
-                end = self.data.find(b"\r\n\r\n", 0, 65536) + 4; m = re.search(rb"(?i)content-length: *(\d{1,12})", self.data[:end]) if end > 3 else None
-                if chunk is None or end > 3 and len(self.data) - end >= (int(m[1]) if m else 0): said_bye = True; answer()
-        except OSError: pass
-        self.report()
-        try: c.close()
-        except OSError: pass
-
-    def report(self):
-        with Flow.lock:
-            if self not in Flow.all: return
-            Flow.all.remove(self)
-        send(type="sent", host=names.get(self.ip, self.ip), port=self.port, data=base64.b64encode(self.data).decode(), full=self.full)
-
-    @staticmethod
-    def waiting():
-        """Is there anything a program sent that we haven't read yet?"""
-        if select.select(Flow.listeners, [], [], 0)[0]: return True
-        for f in list(Flow.all):
-            try:
-                if struct.unpack("i", fcntl.ioctl(f.c.fileno(), termios.FIONREAD, b"\0" * 4))[0]: return True
-            except OSError: pass                                  # just closed, or wrapped in TLS
-        return False
-
-
-def tcp(port):
-    s = socket.create_server(("0.0.0.0", port), backlog=64); Flow.listeners.append(s)
-    while True: threading.Thread(target=Flow(s.accept()[0]).read, daemon=True).start()
-
-
-def refused(text):
-    """Connections to ports we don't listen on, from the kernel probe. The program and its children only, like the rest of the trace."""
-    out = []
-    for ip, port in re.findall(r"airlock_connect: .*ip=(\d+) port=(\d+)", text):
-        ip, port = socket.inet_ntoa(struct.pack("<I", int(ip))), socket.ntohs(int(port)); at = f"{names.get(ip, ip)}:{port}"
-        if port not in PORTS and port != 53 and at not in out: out.append(at)
-    return out[:200]
-
-
-PORTS = [21, 22, 25, 80, 443, 587, 1337, 3000, 4444, 5000, 6667, 8000, 8080, 8443, 9001, 31337]
-
-
 # ---- what the program did, from the kernel's own trace ----
 
 def trace_on():
     for e in EVENTS:
         p = f"{TRACE}/events/syscalls/{e}/enable"
         if os.path.exists(p): open(p, "w").write("1")
-    try:
-        with open(f"{TRACE}/kprobe_events", "w") as f: f.write("p:airlock_connect tcp_v4_connect ip=+4(%si):u32 port=+2(%si):u16")
-        with open(f"{TRACE}/events/kprobes/airlock_connect/enable", "w") as f: f.write("1")
-    except OSError as e: print("airlock: this kernel can't show refused connections:", e)
 
 
 def read_trace(root_pid):
@@ -233,7 +107,6 @@ def read_trace(root_pid):
             continue
         kind = EVENTS.get("sys_enter_" + event[4:] if event.startswith("sys_") and not event.startswith("sys_enter") else event)
         if pid not in family or not kind: continue
-        if kind == "connect": continue          # the fake internet sees these in more detail
         q = re.findall(r'"([^"]*)"', rest)
         if not q and kind != "ptrace": continue
         what = " -> ".join(q) if kind == "rename" else (q[0] if q else "")
@@ -332,6 +205,18 @@ def outl(port, value):
     ctypes.CFUNCTYPE(None, ctypes.c_uint, ctypes.c_uint)(ctypes.addressof(ctypes.c_char.from_buffer(code)))(port, value)
 
 
+def others(pid):
+    """What else the user has running. A program can blank its command line, but not its state."""
+    out = []
+    for d in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            if int(d) == pid or os.stat(f"/proc/{d}").st_uid != UID: continue
+            name, state = open(f"/proc/{d}/stat", errors="replace").read().split("(", 1)[1].rsplit(")", 1)
+            if state.split()[0] not in "ZX": out.append(open(f"/proc/{d}/cmdline", errors="replace").read().replace("\0", " ").strip() or f"[{name}]")
+        except OSError: pass
+    return out
+
+
 def run(order):
     before = snapshot_files()
     open(f"{TRACE}/trace", "w").close(); open(f"{TRACE}/tracing_on", "w").write("1")
@@ -341,7 +226,7 @@ def run(order):
     p = subprocess.Popen(order["argv"], cwd=WORK, env=env, user=UID, group=UID, extra_groups=[], start_new_session=True,
                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     os.set_blocking(p.stdout.fileno(), False)
-    total, ended, reading, look, got, quiet = 0, None, True, 0, 0, 0
+    total, ended, reading, look, got, quiet = 0, None, True, 0, 0, 0          # got: bytes sent out so far; quiet: when that last changed
     while True:
         r, _, _ = select.select([wire] + [p.stdout] * reading, [], [], 0.02)
         if p.stdout in r:
@@ -360,22 +245,16 @@ def run(order):
         if screen and time.monotonic() > look: look = time.monotonic() + 0.1; screen.fill()
         if p.poll() is not None:
             now = time.monotonic(); ended = ended or now
-            if Flow.waiting() or Flow.got != got: got, quiet = Flow.got, now
-            if now - max(ended, quiet) > 0.2 or now - ended > 5: break      # let the fake internet finish reading
+            if internet.Flow.got != got: got, quiet = internet.Flow.got, now
+            if not internet.busy() and not others(p.pid) or now - max(ended, quiet) > 2 or now - ended > 5: break      # what it left behind gets 2 more seconds, 5 if it keeps sending
         if time.monotonic() - start > deadline: break
     timed_out = p.poll() is None
     open(f"{TRACE}/tracing_on", "w").write("0")
-    left = []
-    for d in filter(str.isdigit, os.listdir("/proc")):
-        try:
-            if os.stat(f"/proc/{d}").st_uid == UID and int(d) != p.pid:
-                left.append(open(f"/proc/{d}/cmdline").read().replace("\0", " ").strip())
-        except OSError: pass
-    making.acquire()
+    left = others(p.pid); internet.making.acquire()
     os.kill(-1, signal.SIGSTOP)                            # hold everything still while we and the host look
     end = time.monotonic() + 3
-    while time.monotonic() < end and Flow.waiting(): time.sleep(0.02)
-    for f in list(Flow.all): f.report()                    # connections that are still open
+    while time.monotonic() < end and select.select(internet.listeners, [], [], 0)[0] or internet.Flow.got != got: got = internet.Flow.got; time.sleep(0.02)
+    for f in list(internet.Flow.all): f.report()           # packets, and connections that are still open
     after, changed, room = snapshot_files(), {}, 8 << 20
     for path, sig in after.items():
         if before.get(path) != sig:
@@ -383,8 +262,7 @@ def run(order):
             except OSError: data = b""
             room -= len(data or b"")
             changed[path] = {"new": path not in before, "data": None if data is None else base64.b64encode(data).decode()}
-    send(type="done", code=None if timed_out else p.returncode, timed_out=timed_out, events=read_trace(p.pid), refused=refused(open(f"{TRACE}/trace", errors="replace").read()),
-         changed=changed, deleted=[x for x in before if x not in after], still_running=[x for x in left if x], pid=p.pid, pids=[int(d) for d in os.listdir("/proc") if d.isdigit()])
+    send(type="done", code=None if timed_out else p.returncode, timed_out=timed_out, events=read_trace(p.pid), changed=changed, deleted=[x for x in before if x not in after], still_running=left, pid=p.pid, pids=[int(d) for d in os.listdir("/proc") if d.isdigit()])
     select.select([wire], [], [], 5)                       # the host takes its own look before we switch off
 
 
@@ -393,8 +271,6 @@ try:
     mount("devtmpfs", "/dev"); mount("proc", "/proc"); mount("sysfs", "/sys"); mount("tracefs", TRACE)
     mount("tmpfs", "/tmp", "mode=1777"); mount("tmpfs", "/dev/shm", "mode=1777"); mount("devpts", "/dev/pts", "ptmxmode=0666")
     for d in (HOME, WORK): os.makedirs(d, exist_ok=True); os.chown(d, UID, UID)
-    sh("/usr/bin/ip", "link", "set", "lo", "up")
-    sh("/usr/bin/ip", "route", "add", "local", "0.0.0.0/0", "dev", "lo")   # every address on earth is this machine
     wire = open(os.open("/dev/ttyS1", os.O_RDWR | os.O_NOCTTY), "r+b", buffering=0)
     tty.setraw(wire.fileno())
     class Lines:                                                         # buffered reads, unbuffered writes
@@ -411,9 +287,8 @@ try:
             line, _, s.b = s.b.partition(b"\n"); return line
     wire = Lines(wire)
     resource.setrlimit(resource.RLIMIT_NPROC, (256, 256))                 # inherited; root is exempt, a fork bomb is not
-    if os.path.exists("/usr/bin/openssl"): trust_ourselves()
-    threading.Thread(target=dns, daemon=True).start()
-    for port in PORTS: threading.Thread(target=tcp, args=(port,), daemon=True).start()
+    internet.start(send)
+    if os.path.exists(p := "/proc/sys/kernel/io_uring_disabled"): open(p, "w").write("2")      # files opened that way would not be in the trace
     os.sched_setscheduler(0, os.SCHED_RR | os.SCHED_RESET_ON_FORK, os.sched_param(1))      # a busy program can't starve us
     open("/run/airlock", "w").close()                                    # lets examples check where they are
     open(f"{TRACE}/buffer_size_kb", "w").write("8192")

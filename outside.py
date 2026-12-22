@@ -4,7 +4,8 @@ The report from inside the machine is only as honest as the guest kernel. This w
 list from outside, so a process that hides from /proc still shows up. It needs the guest to run the same
 kernel as the host (the default), because that is where the type information comes from.
 """
-import os, struct
+import hashlib, json, os, struct
+from pathlib import Path
 
 BTF, KTEXT = "/sys/kernel/btf/vmlinux", 0xffffffff80000000
 DIRECT = [(0xffff888000000000, 0xffffc87fffffffff), (0xff11000000000000, 0xff90ffffffffffff)]   # 4 and 5 level paging, no KASLR
@@ -33,6 +34,17 @@ def struct_offsets(name, want, path=BTF):
             if s(n) in want: found.setdefault(s(n), off)
             elif not s(n) and struct.unpack_from("<I", b, pos[t] + 4)[0] >> 24 & 31 in (4, 5): walk(t, off)
     walk(root, 0)
+    return found
+
+
+def layout():
+    """Where the interesting members of a process sit. Reading the kernel's type information takes a tenth of a second, so it's kept next to the build."""
+    me = os.uname(); at = Path(__file__).resolve().parent / f"build/layout-{hashlib.sha256((me.release + me.version).encode()).hexdigest()[:12]}.json"
+    try: return json.loads(at.read_text())
+    except (OSError, ValueError): pass
+    found = {"task": struct_offsets("task_struct", {"tasks", "tgid", "real_parent", "cred", "comm"}), "cred": struct_offsets("cred", {"uid", "euid"})}
+    try: new = at.with_suffix(f".{os.getpid()}"); new.write_text(json.dumps(found)); new.replace(at)
+    except OSError: pass
     return found
 
 
@@ -70,8 +82,7 @@ class Guest:
 
     def processes(self):
         """[{pid, parent, uid, name}], by following init_task.tasks."""
-        t = struct_offsets("task_struct", {"tasks", "tgid", "real_parent", "cred", "comm"})
-        c = struct_offsets("cred", {"uid", "euid"})
+        t, c = layout()["task"], layout()["cred"]
         head = (self.init_task or symbol("init_task")) + t["tasks"]; at, out = self.u64(head), []
         while at != head and len(out) < 10000:          # a corrupted list must not hang the host
             task = at - t["tasks"]
