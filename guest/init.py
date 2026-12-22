@@ -277,7 +277,7 @@ def run(order):
             except OSError: data = b""
             room -= len(data or b"")
             changed[path] = {"new": path not in before, "data": None if data is None else base64.b64encode(data).decode()}
-    send(type="done", code=None if timed_out else p.returncode, timed_out=timed_out, events=read_trace(p.pid), opened=opened, changed=changed, deleted=[x for x in before if x not in after], still_running=left, pid=p.pid, pids=[int(d) for d in os.listdir("/proc") if d.isdigit()])
+    send(type="done", code=None if timed_out else p.returncode, timed_out=timed_out, events=read_trace(p.pid), opened=opened, asked=internet.asked, changed=changed, deleted=[x for x in before if x not in after], still_running=left, pid=p.pid, pids=[int(d) for d in os.listdir("/proc") if d.isdigit()])
     select.select([wire], [], [], 5)                       # the host takes its own look before we switch off
 
 

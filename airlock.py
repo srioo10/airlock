@@ -145,7 +145,7 @@ def encodings(secret):
 def check_report(m):
     """Raise unless the final report has the right shape, so a lying guest can't crash the code that reads it."""
     texts = lambda xs: isinstance(xs, list) and all(isinstance(x, str) for x in xs)
-    ok = (texts(m["deleted"]) and texts(m["still_running"]) and isinstance(m["changed"], dict) and isinstance(m["pids"], list) and isinstance(m["events"], list) and texts(m["opened"])
+    ok = (texts(m["deleted"]) and texts(m["still_running"]) and isinstance(m["changed"], dict) and isinstance(m["pids"], list) and isinstance(m["events"], list) and texts(m["opened"]) and type(m["asked"]) is int
           and all(texts(e) and len(e) == 2 for e in m["events"]) and all(type(p) is int for p in [m["pid"], *m["pids"]])
           and all(isinstance(c, dict) and {"new", "data"} <= c.keys() and isinstance(c["data"], str | None) for c in m["changed"].values()))
     if not ok: raise ValueError("bad report")
@@ -208,7 +208,9 @@ def clean(text, limit=200):
     return "".join(c if c.isprintable() else "?" for c in str(text))[:limit]
 
 
-def amount(r): return sum(x["bytes"] for x in r["sent"]) + sum(map(len, r["names"]))
+def amount(r):
+    """How much a program told the outside. An empty connection counts for one: where it goes can spell something too."""
+    return sum(x["bytes"] + 1 for x in r["sent"]) + r["asked"]
 
 
 def in_step(usual, runs, step):
@@ -229,7 +231,7 @@ class Session:
 
     def start(self):
         self.tokens, baited = bait(self.longer, self.extra); self.homes = {name: path for name, t in self.tokens.items() for path, text in baited.items() if t in text}      # secret -> the file it's in
-        self.r = {"sent": [], "names": [], "events": [], "opened": [], "changed": {}, "deleted": [], "still_running": [], "hidden": [], "root": [],
+        self.r = {"sent": [], "names": [], "events": [], "opened": [], "asked": 0, "changed": {}, "deleted": [], "still_running": [], "hidden": [], "root": [],
                   "proof": {}, "code": None, "timed_out": False, "finished": False}
         self.world = self.machine.world()
         self.world.order(self.argv, {**baited, **self.files}, timeout=self.timeout)
@@ -258,7 +260,7 @@ class Session:
         elif kind == "crash": r["error"] = clean(m["error"])
         elif kind == "done":
             check_report(m)
-            r.update({k: m[k] for k in ("events", "opened", "changed", "deleted", "still_running", "code", "timed_out")}, finished=True)
+            r.update({k: m[k] for k in ("events", "opened", "asked", "changed", "deleted", "still_running", "code", "timed_out")}, finished=True)
             try: r.update(outside.compare(outside.processes(self.world.shared, self.init_task), set(m["pids"]), m["pid"]))
             except (OSError, LookupError, ValueError, struct.error) as e: r["outside_error"] = str(e)
             self.world.send(bye=True)
@@ -276,7 +278,8 @@ class Session:
     def prove(self, r, timeout):
         """Did a secret leave in a shape we can't read, like real encryption? Start the program again in fresh copies of the machine, with the secret it
         opened made longer. If it then sends more, in step with the secret, that's what it is sending. Two copies with no change show how much it varies by itself.
-        tar and some ciphers round up to big blocks, so if small steps show nothing it tries big ones."""
+        tar and some ciphers round up to big blocks, so if small steps show nothing it tries big ones.
+        A program that sends a letter at a time can run out of time on the longer secret, and then it tries tiny ones."""
         suspects = [name for name, path in self.homes.items() if name not in r["stolen"] and path in r["opened"]]
         if not suspects or not r["finished"] or not (r["sent"] or r["names"]): return
         def again(name, extra):
@@ -284,11 +287,15 @@ class Session:
         if sys.stderr.isatty(): print("airlock: it opened a secret and sent something, checking if they're related...", file=sys.stderr)
         with ThreadPoolExecutor(6) as ex:
             same = [ex.submit(again, "none", 0) for _ in "ab"]
-            for step in (600, 60000) if timeout < 12 or len(suspects) < 3 else (600,):        # a slow program doesn't get to waste minutes
+            step = 600
+            while step:
                 grown = {name: [ex.submit(again, name, n * step) for n in (1, 2, 4)] for name in suspects if name not in r["stolen"]}
-                usual = [amount(r), *(f.result() for f in same)]
+                usual, slow = [amount(r), *(f.result() for f in same)], False
                 for name, runs in grown.items():
-                    if (more := in_step(usual, [f.result() for f in runs], step)): r["stolen"].append(name); r["proof"][name] = [4 * step, more]
+                    runs = [f.result() for f in runs]; slow |= None in runs
+                    if (more := in_step(usual, runs, step)): r["stolen"].append(name); r["proof"][name] = [4 * step, more]
+                if step != 600 or None in usual or set(suspects) <= set(r["stolen"]): break
+                step = 60 if slow else 60000 if timeout < 12 or len(suspects) < 3 else 0      # the last: a slow program doesn't get to waste minutes
 
     def _run(self):
         world = None

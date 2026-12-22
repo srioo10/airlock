@@ -108,7 +108,11 @@ def udp(s):
     for data, _, ip, port in packets(s): keep_packet(data, ip, port)
 
 
+asked = 0          # bytes of names looked up, repeats too: each name is reported once, but which one comes next can spell something
+
+
 def dns(s):
+    global asked
     for q, peer, ip, port in packets(s):
         try:
             i, labels = 12, []
@@ -116,6 +120,7 @@ def dns(s):
             name, (qtype,) = ".".join(labels), struct.unpack(">H", q[i + 1:i + 3])
         except (IndexError, struct.error): keep_packet(q, ip, port); continue        # not a question, but it did leave
         if q[i + 5:] and not (len(q) == i + 16 and q[i + 5:i + 8] == b"\0\0\x29"): keep_packet(q[i + 5:], ip, port)      # a question with luggage, other than the usual list of options
+        asked += len(name)
         if name not in addresses:
             n = len(addresses) % 130000; addresses[name] = f"198.{18 + (n >> 16)}.{n >> 8 & 255}.{n & 255}"; names[addresses[name]] = name
             send(type="dns", name=name)
