@@ -191,13 +191,13 @@ def layers(data, most=64 << 20):
 
 def leaked(tokens, data):
     from urllib.parse import unquote_to_bytes
-    found = set(); shapes = {name: encodings(t) for name, t in tokens.items()}; left = {name: set(range(len(t) - 7)) for name, t in tokens.items()}
+    found = set(); shapes = {name: encodings(t) for name, t in tokens.items()}; left = {name: set(range(0, len(t) - 7, 4)) for name, t in tokens.items()}
     for d in layers(data):
-        seen = d + b"\0" + unquote_to_bytes(d) + b"\0" + re.sub(rb"\s", b"", d)
+        seen = b"\0".join([d, *([unquote_to_bytes(d)] if b"%" in d else []), *([tight] if len(tight := d.translate(None, b" \t\r\n\v\f")) < len(d) else [])])
         found |= {name for name, es in shapes.items() if name not in found and any(e in seen for e in es)}
         for name, t in tokens.items():                   # in pieces: most of its 8-letter stretches turn up somewhere
-            left[name] -= {i for i in left[name] if t[i:i + 8].encode() in seen}
-            if len(left[name]) < .5 * (len(t) - 7): found.add(name)
+            if name not in found: left[name] -= {i for i in left[name] if t[i:i + 8].encode() in seen}
+            if len(left[name]) < len(range(0, len(t) - 7, 4)) / 2: found.add(name)
     if len(data) <= 1 << 20:                          # scrambled with one repeated byte, the usual cheap trick
         found |= {name for name, t in tokens.items() if name not in found and any(bytes(b ^ k for b in t.encode()) in data for k in range(1, 256))}
     return [name for name in tokens if name in found]
@@ -280,7 +280,7 @@ class Session:
         suspects = [name for name, path in self.homes.items() if name not in r["stolen"] and path in r["opened"]]
         if not suspects or not r["finished"] or not (r["sent"] or r["names"]): return
         def again(name, extra):
-            with Session(self.machine, self.argv, self.files, timeout, longer=name, extra=extra) as s: x = s.run(); return amount(x) if x["finished"] and not x["timed_out"] else None
+            with Session(self.machine, self.argv, self.files, timeout, longer=name, extra=extra) as s: x = s.run(); return amount(x) if x["finished"] and x["timed_out"] == r["timed_out"] else None
         if sys.stderr.isatty(): print("airlock: it opened a secret and sent something, checking if they're related...", file=sys.stderr)
         with ThreadPoolExecutor(6) as ex:
             same = [ex.submit(again, "none", 0) for _ in "ab"]

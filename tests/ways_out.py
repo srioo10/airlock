@@ -87,6 +87,7 @@ SECOND = {
     "after four quiet seconds": "time.sleep(4); post(base64.b85encode(K))",
     "a garbled name lookup": "udp(b'\\xff' * 14 + K, 53)",
     "a real name lookup with luggage": "udp(b'\\x12\\x34\\1\\0\\0\\1\\0\\0\\0\\0\\0\\0\\2ok\\7example\\0\\0\\1\\0\\1' + K, 53)",
+    "encrypted, then it never ends": CIPHER + "k = os.urandom(32); post(seal(K, k)); time.sleep(99)",
     "seventy thousand names first": "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\nfor i in range(70000): s.sendto(b'\\x12\\x34\\1\\0\\0\\1\\0\\0\\0\\0\\0\\0\\5%05d\\7example\\0\\0\\1\\0\\1' % i, ('203.0.113.9', 53))\ntime.sleep(1); look(K.split()[4][:48].decode() + '.example')",
 }
 # reads the key for a local reason, then sends something else whose size is different every time: the easiest to accuse by mistake
