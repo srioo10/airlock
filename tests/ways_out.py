@@ -7,7 +7,7 @@ WAYS are thefts, one per way out of the machine, taken from what public write-up
 Airlock, where the secrets are fake and the internet is too. harmless.json holds ordinary scripts written by another model (Gemini 4 Hydrogen)
 that was told what the machine looks like and not how Airlock decides.
 """
-import json, sys, time
+import json, re, sys, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -95,7 +95,8 @@ READERS = {
     "checks the key, sends a few random packets": "print(K[:20])\nfor _ in range(random.randint(1, 9)): udp(os.urandom(random.randint(20, 900)), 8125)",
     "checks the key, sends its fingerprint": "import hashlib; post(hashlib.sha256(K).hexdigest().encode())",
 }
-WAYS, SECOND, READERS = ({name: HEAD + code for name, code in d.items()} for d in (WAYS, SECOND, READERS))
+whole = lambda code: (HEAD if re.search(r"\bK\b", code) else HEAD.replace("; K = open(F, 'rb').read()", "")) + code        # a script that opens the key its own way must not also open it ours
+WAYS, SECOND, READERS = ({name: whole(code) for name, code in d.items()} for d in (WAYS, SECOND, READERS))
 
 
 def try_one(m, code, timeout=10):

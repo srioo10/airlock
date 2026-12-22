@@ -120,6 +120,20 @@ def read_trace(root_pid):
     return out
 
 
+class Bait:
+    """Which of the fake secrets were opened, by whatever path. The trace only has the words a program used, like "id_rsa"."""
+    def __init__(self, paths):
+        self.fd, self.paths = libc.inotify_init1(os.O_NONBLOCK), {}
+        for p in paths: self.paths[libc.inotify_add_watch(self.fd, p.encode(), 0x20)] = p          # IN_OPEN
+
+    def opened(self):
+        try: b = os.read(self.fd, 1 << 16)
+        except BlockingIOError: return []
+        at, seen = 0, {}
+        while at < len(b): seen[self.paths.get(struct.unpack_from("i", b, at)[0])] = 1; at += 16 + struct.unpack_from("I", b, at + 12)[0]
+        return [p for p in seen if p]
+
+
 def snapshot_files():
     found = {}
     for top in (HOME, WORK, "/tmp", "/etc", "/var"):
@@ -218,7 +232,7 @@ def others(pid):
 
 
 def run(order):
-    before = snapshot_files()
+    before, bait = snapshot_files(), Bait(p for p in order.get("files", {}) if p.startswith(HOME))
     open(f"{TRACE}/trace", "w").close(); open(f"{TRACE}/tracing_on", "w").write("1")
     env = {"HOME": HOME, "USER": "user", "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "TERM": "dumb", "PYTHONUNBUFFERED": "1",
            "DISPLAY": ":0", "XDG_RUNTIME_DIR": "/tmp", **order.get("env", {})}
@@ -250,7 +264,7 @@ def run(order):
         if time.monotonic() - start > deadline: break
     timed_out = p.poll() is None
     open(f"{TRACE}/tracing_on", "w").write("0")
-    left = others(p.pid); internet.making.acquire()
+    left, opened = others(p.pid), bait.opened(); internet.making.acquire()
     os.kill(-1, signal.SIGSTOP)                            # hold everything still while we and the host look
     end = time.monotonic() + 3
     while time.monotonic() < end and select.select(internet.listeners, [], [], 0)[0] or internet.Flow.got != got: got = internet.Flow.got; time.sleep(0.02)
@@ -262,7 +276,7 @@ def run(order):
             except OSError: data = b""
             room -= len(data or b"")
             changed[path] = {"new": path not in before, "data": None if data is None else base64.b64encode(data).decode()}
-    send(type="done", code=None if timed_out else p.returncode, timed_out=timed_out, events=read_trace(p.pid), changed=changed, deleted=[x for x in before if x not in after], still_running=left, pid=p.pid, pids=[int(d) for d in os.listdir("/proc") if d.isdigit()])
+    send(type="done", code=None if timed_out else p.returncode, timed_out=timed_out, events=read_trace(p.pid), opened=opened, changed=changed, deleted=[x for x in before if x not in after], still_running=left, pid=p.pid, pids=[int(d) for d in os.listdir("/proc") if d.isdigit()])
     select.select([wire], [], [], 5)                       # the host takes its own look before we switch off
 
 
