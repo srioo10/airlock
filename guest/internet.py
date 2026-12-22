@@ -44,18 +44,19 @@ def every_port(tcp, udp):
 
 class Flow:
     """Everything one connection sent, or all packets to one place."""
-    all, lock, got = [], threading.Lock(), 0
+    all, lock, got, told = [], threading.Lock(), 0, 0
 
-    def __init__(self, ip, port): self.ip, self.port, self.data, self.full = plain(ip), port, bytearray(), False; Flow.all.append(self)
+    def __init__(self, ip, port): self.ip, self.port, self.data, self.full = plain(ip), port, bytearray(), False; self.size = 1; Flow.all.append(self)      # an empty connection counts for one: where it goes can spell something too
 
     def add(self, chunk):
         room = max(0, min((8 << 20) - len(self.data), (64 << 20) - Flow.got)); self.full |= len(chunk) > room
-        self.data += chunk[:room]; Flow.got += len(chunk)
+        self.data += chunk[:room]; Flow.got += len(chunk); self.size += len(chunk)
 
     def report(self):
         with Flow.lock:
             if self not in Flow.all: return
-            send(type="sent", host=names.get(self.ip, self.ip), port=self.port, data=base64.b64encode(self.data).decode(), full=self.full)
+            Flow.told += self.size
+            if not quiet: send(type="sent", host=names.get(self.ip, self.ip), port=self.port, data=base64.b64encode(self.data).decode(), full=self.full)
             Flow.all.remove(self)                              # last, so whoever finds it gone knows the host has it
 
 
@@ -108,6 +109,7 @@ def udp(s):
     for data, _, ip, port in packets(s): keep_packet(data, ip, port)
 
 
+quiet = False      # when only the amount matters, as in Session.prove, the details stay here: a message costs more than the connection it describes
 asked = 0          # bytes of names looked up, repeats too: each name is reported once, but which one comes next can spell something
 
 
@@ -123,7 +125,7 @@ def dns(s):
         asked += len(name)
         if name not in addresses:
             n = len(addresses) % 130000; addresses[name] = f"198.{18 + (n >> 16)}.{n >> 8 & 255}.{n & 255}"; names[addresses[name]] = name
-            send(type="dns", name=name)
+            if not quiet: send(type="dns", name=name)
         answer = b"\xc0\x0c\0\1\0\1\0\0\0\x3c\0\4" + socket.inet_aton(addresses[name]) if qtype == 1 else b""
         try: s.sendto(q[:2] + b"\x81\x80\0\1" + struct.pack(">H", bool(answer)) + b"\0\0\0\0" + q[12:i + 5] + answer, peer)
         except OSError: pass

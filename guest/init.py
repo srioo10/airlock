@@ -232,6 +232,7 @@ def others(pid):
 
 
 def run(order):
+    internet.quiet = order.get("quiet") is True
     before, bait = snapshot_files(), Bait(p for p in order.get("files", {}) if p.startswith(HOME))
     open(f"{TRACE}/trace", "w").close(); open(f"{TRACE}/tracing_on", "w").write("1")
     env = {"HOME": HOME, "USER": "user", "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "TERM": "dumb", "PYTHONUNBUFFERED": "1",
@@ -277,7 +278,7 @@ def run(order):
             except OSError: data = b""
             room -= len(data or b"")
             changed[path] = {"new": path not in before, "data": None if data is None else base64.b64encode(data).decode()}
-    send(type="done", code=None if timed_out else p.returncode, timed_out=timed_out, events=read_trace(p.pid), opened=opened, asked=internet.asked, changed=changed, deleted=[x for x in before if x not in after], still_running=left, pid=p.pid, pids=[int(d) for d in os.listdir("/proc") if d.isdigit()])
+    send(type="done", code=None if timed_out else p.returncode, timed_out=timed_out, events=read_trace(p.pid), opened=opened, told=internet.Flow.told + internet.asked, changed=changed, deleted=[x for x in before if x not in after], still_running=left, pid=p.pid, pids=[int(d) for d in os.listdir("/proc") if d.isdigit()])
     select.select([wire], [], [], 5)                       # the host takes its own look before we switch off
 
 

@@ -78,9 +78,9 @@ class World:
 
     def send(self, **msg): self.s.sendall(json.dumps(msg).encode() + b"\n")
 
-    def order(self, argv=None, files=None, env=None, timeout=20):
+    def order(self, argv=None, files=None, env=None, timeout=20, quiet=False):
         """First message after a wake: fresh randomness, files to place, what to run."""
-        self.send(seed=secrets.token_hex(32), argv=argv, env=env or {}, timeout=timeout,
+        self.send(seed=secrets.token_hex(32), argv=argv, env=env or {}, timeout=timeout, quiet=quiet,
                   files={k: base64.b64encode(v if isinstance(v, bytes) else v.encode()).decode() for k, v in (files or {}).items()})
 
     def __iter__(self):
@@ -145,7 +145,7 @@ def encodings(secret):
 def check_report(m):
     """Raise unless the final report has the right shape, so a lying guest can't crash the code that reads it."""
     texts = lambda xs: isinstance(xs, list) and all(isinstance(x, str) for x in xs)
-    ok = (texts(m["deleted"]) and texts(m["still_running"]) and isinstance(m["changed"], dict) and isinstance(m["pids"], list) and isinstance(m["events"], list) and texts(m["opened"]) and type(m["asked"]) is int
+    ok = (texts(m["deleted"]) and texts(m["still_running"]) and isinstance(m["changed"], dict) and isinstance(m["pids"], list) and isinstance(m["events"], list) and texts(m["opened"]) and type(m["told"]) is int
           and all(texts(e) and len(e) == 2 for e in m["events"]) and all(type(p) is int for p in [m["pid"], *m["pids"]])
           and all(isinstance(c, dict) and {"new", "data"} <= c.keys() and isinstance(c["data"], str | None) for c in m["changed"].values()))
     if not ok: raise ValueError("bad report")
@@ -208,11 +208,6 @@ def clean(text, limit=200):
     return "".join(c if c.isprintable() else "?" for c in str(text))[:limit]
 
 
-def amount(r):
-    """How much a program told the outside. An empty connection counts for one: where it goes can spell something too."""
-    return sum(x["bytes"] + 1 for x in r["sent"]) + r["asked"]
-
-
 def in_step(usual, runs, step):
     """How much more was sent when the secret grew by 1, 2 and 4 steps, if that really followed the secret. Otherwise 0."""
     if None in usual or None in runs: return 0
@@ -231,10 +226,10 @@ class Session:
 
     def start(self):
         self.tokens, baited = bait(self.longer, self.extra); self.homes = {name: path for name, t in self.tokens.items() for path, text in baited.items() if t in text}      # secret -> the file it's in
-        self.r = {"sent": [], "names": [], "events": [], "opened": [], "asked": 0, "changed": {}, "deleted": [], "still_running": [], "hidden": [], "root": [],
+        self.r = {"sent": [], "names": [], "events": [], "opened": [], "told": 0, "changed": {}, "deleted": [], "still_running": [], "hidden": [], "root": [],
                   "proof": {}, "code": None, "timed_out": False, "finished": False}
         self.world = self.machine.world()
-        self.world.order(self.argv, {**baited, **self.files}, timeout=self.timeout)
+        self.world.order(self.argv, {**baited, **self.files}, timeout=self.timeout, quiet=bool(self.longer))
 
     def checkpoint(self): self.asked = True; self.world.send(checkpoint=True)
 
@@ -260,7 +255,7 @@ class Session:
         elif kind == "crash": r["error"] = clean(m["error"])
         elif kind == "done":
             check_report(m)
-            r.update({k: m[k] for k in ("events", "opened", "asked", "changed", "deleted", "still_running", "code", "timed_out")}, finished=True)
+            r.update({k: m[k] for k in ("events", "opened", "told", "changed", "deleted", "still_running", "code", "timed_out")}, finished=True)
             try: r.update(outside.compare(outside.processes(self.world.shared, self.init_task), set(m["pids"]), m["pid"]))
             except (OSError, LookupError, ValueError, struct.error) as e: r["outside_error"] = str(e)
             self.world.send(bye=True)
@@ -281,16 +276,16 @@ class Session:
         tar and some ciphers round up to big blocks, so if small steps show nothing it tries big ones.
         A program that sends a letter at a time can run out of time on the longer secret, and then it tries tiny ones."""
         suspects = [name for name, path in self.homes.items() if name not in r["stolen"] and path in r["opened"]]
-        if not suspects or not r["finished"] or not (r["sent"] or r["names"]): return
+        if not suspects or not r["finished"] or not r["told"]: return
         def again(name, extra):
-            with Session(self.machine, self.argv, self.files, timeout, longer=name, extra=extra) as s: x = s.run(); return amount(x) if x["finished"] and x["timed_out"] == r["timed_out"] else None
+            with Session(self.machine, self.argv, self.files, timeout, longer=name, extra=extra) as s: x = s.run(); return x["told"] if x["finished"] and x["timed_out"] == r["timed_out"] else None
         if sys.stderr.isatty(): print("airlock: it opened a secret and sent something, checking if they're related...", file=sys.stderr)
         with ThreadPoolExecutor(6) as ex:
             same = [ex.submit(again, "none", 0) for _ in "ab"]
             step = 600
             while step:
                 grown = {name: [ex.submit(again, name, n * step) for n in (1, 2, 4)] for name in suspects if name not in r["stolen"]}
-                usual, slow = [amount(r), *(f.result() for f in same)], False
+                usual, slow = [r["told"], *(f.result() for f in same)], False
                 for name, runs in grown.items():
                     runs = [f.result() for f in runs]; slow |= None in runs
                     if (more := in_step(usual, runs, step)): r["stolen"].append(name); r["proof"][name] = [4 * step, more]
