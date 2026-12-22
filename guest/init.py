@@ -124,7 +124,7 @@ class Bait:
     """Which of the fake secrets were opened, by whatever path. The trace only has the words a program used, like "id_rsa"."""
     def __init__(self, paths):
         self.fd, self.paths = libc.inotify_init1(os.O_NONBLOCK), {}
-        for p in paths: self.paths[libc.inotify_add_watch(self.fd, p.encode(), 0x20)] = p          # IN_OPEN
+        for p in paths: self.paths[libc.inotify_add_watch(self.fd, p.encode(), 0x20 | 0x80000000)] = p          # IN_OPEN, once each
 
     def opened(self):
         try: b = os.read(self.fd, 1 << 16)
@@ -267,7 +267,8 @@ def run(order):
     left, opened = others(p.pid), bait.opened(); internet.making.acquire()
     os.kill(-1, signal.SIGSTOP)                            # hold everything still while we and the host look
     end = time.monotonic() + 3
-    while time.monotonic() < end and select.select(internet.listeners, [], [], 0)[0] or internet.Flow.got != got: got = internet.Flow.got; time.sleep(0.02)
+    if internet.talking: got = -1                          # a thread may hold bytes it has read and not noted yet, so look twice
+    while time.monotonic() < end and (internet.unread() or internet.Flow.got != got): got = internet.Flow.got; time.sleep(0.02)
     for f in list(internet.Flow.all): f.report()           # packets, and connections that are still open
     after, changed, room = snapshot_files(), {}, 8 << 20
     for path, sig in after.items():

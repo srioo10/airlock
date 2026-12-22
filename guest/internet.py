@@ -44,7 +44,7 @@ def every_port(tcp, udp):
 
 class Flow:
     """Everything one connection sent, or all packets to one place."""
-    all, open, lock, got = [], 0, threading.Lock(), 0
+    all, lock, got = [], threading.Lock(), 0
 
     def __init__(self, ip, port): self.ip, self.port, self.data, self.full = plain(ip), port, bytearray(), False; Flow.all.append(self)
 
@@ -55,13 +55,31 @@ class Flow:
     def report(self):
         with Flow.lock:
             if self not in Flow.all: return
-            Flow.all.remove(self)
-        send(type="sent", host=names.get(self.ip, self.ip), port=self.port, data=base64.b64encode(self.data).decode(), full=self.full)
+            send(type="sent", host=names.get(self.ip, self.ip), port=self.port, data=base64.b64encode(self.data).decode(), full=self.full)
+            Flow.all.remove(self)                              # last, so whoever finds it gone knows the host has it
 
 
-def busy():
-    """Is there anything a program sent that we haven't read to its end?"""
-    return Flow.open > 0 or bool(select.select(listeners, [], [], 0)[0])
+hands, talking = set(), set()          # threads holding something they just took from the kernel; connections that are open
+
+
+def unread():
+    """Has a program sent anything that isn't in a Flow yet? The order matters: a thread raises its hand before it takes something from a socket."""
+    if select.select(listeners, [], [], 0)[0] or hands: return True
+    for c in list(talking):
+        try:
+            if not c.ready or struct.unpack("i", fcntl.ioctl(c.c.fileno(), termios.FIONREAD, b"\0" * 4))[0]: return True
+        except (OSError, ValueError): pass                        # just closed
+    return False
+
+
+def busy(): return unread() or bool(talking)
+
+
+def taking(s):
+    """Wait for something, with our hand up from before it is taken until the caller comes back for more."""
+    me = threading.get_ident()
+    while True:
+        hands.discard(me); select.select([s], [], []); hands.add(me); yield
 
 
 # ---- packets ----
@@ -69,8 +87,9 @@ def busy():
 def packets(s):
     """(data, who sent it, address and port it was meant for)"""
     s.setsockopt(socket.IPPROTO_IPV6, 74, 1); s.setsockopt(socket.IPPROTO_IP, 20, 1)           # RECVORIGDSTADDR, v6 and v4
-    while True:
+    for _ in taking(s):
         data, extra, _, peer = s.recvmsg(65536, 256); ip, port = "0.0.0.0", 0
+        if peer[1] == 53: continue                                    # our own answer, to someone who already left
         for _, kind, a in extra:
             if kind == 20: port, ip = struct.unpack(">H", a[2:4])[0], socket.inet_ntoa(a[4:8])
             if kind == 74: port, ip = struct.unpack(">H", a[2:4])[0], socket.inet_ntop(socket.AF_INET6, a[8:24])
@@ -96,7 +115,7 @@ def dns(s):
             while q[i]: labels.append(q[i + 1:i + 1 + q[i]].decode("latin1")); i += q[i] + 1
             name, (qtype,) = ".".join(labels), struct.unpack(">H", q[i + 1:i + 3])
         except (IndexError, struct.error): keep_packet(q, ip, port); continue        # not a question, but it did leave
-        if len(q) - i > 80: keep_packet(q, ip, port)                                    # a question with luggage
+        if q[i + 5:] and not (len(q) == i + 16 and q[i + 5:i + 8] == b"\0\0\x29"): keep_packet(q[i + 5:], ip, port)      # a question with luggage, other than the usual list of options
         if name not in addresses:
             n = len(addresses) % 130000; addresses[name] = f"198.{18 + (n >> 16)}.{n >> 8 & 255}.{n & 255}"; names[addresses[name]] = name
             send(type="dns", name=name)
@@ -145,7 +164,7 @@ class Connection:
 
     def __init__(self, c):
         ip, port = c.getsockname()[:2]; self.c, self.flow, self.clerk = c, Flow(ip, port), port in GREET
-        self.line, self.login, self.letter = b"", 0, False; Flow.open += 1
+        self.line, self.login, self.letter = b"", 0, False; self.ready = False; talking.add(self)      # ready: past the greeting, so what is unread can be counted
 
     def encrypt(self):
         base = identity(self.flow.ip)
@@ -185,6 +204,7 @@ class Connection:
                     if self.c.recv(1, socket.MSG_PEEK) == b"\x16" and tls: self.encrypt()
                 except TimeoutError: done = True; self.bye()                      # quiet so far; whatever comes later is still recorded
             while True:
+                self.ready = True
                 try: chunk = self.c.recv(65536)
                 except TimeoutError: chunk = None
                 if chunk == b"": break
@@ -198,11 +218,11 @@ class Connection:
         flow.report()
         try: self.c.close()
         except OSError: pass
-        with Flow.lock: Flow.open -= 1
+        talking.discard(self)
 
 
 def tcp(s):
-    while True: threading.Thread(target=Connection(s.accept()[0]).read, daemon=True).start()
+    for _ in taking(s): threading.Thread(target=Connection(s.accept()[0]).read, daemon=True).start()
 
 
 def start(tell):

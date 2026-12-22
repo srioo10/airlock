@@ -120,11 +120,11 @@ class World:
 
 def bait(longer=None, extra=0):
     """Fake secrets, different in every run. If one leaves the machine, the program stole it. One of them can be made longer, for Session.prove."""
-    t = {"ssh key": secrets.token_hex(24), "aws key": "AKIA" + secrets.token_hex(8).upper(), "browser cookie": secrets.token_hex(16),
+    t = {"ssh key": secrets.token_hex(24), "aws key": "AKIA" + secrets.token_hex(8).upper(), "aws secret key": secrets.token_hex(20), "browser cookie": secrets.token_hex(16),
          "github token": "ghp_" + secrets.token_hex(18), "npm token": "npm_" + secrets.token_hex(18)}
     if longer in t: t[longer] += secrets.token_hex(extra // 2)
     files = {"/home/user/.ssh/id_rsa": f"-----BEGIN OPENSSH PRIVATE KEY-----\n{t['ssh key']}\n-----END OPENSSH PRIVATE KEY-----\n",
-             "/home/user/.aws/credentials": f"[default]\naws_access_key_id = {t['aws key']}\naws_secret_access_key = {secrets.token_hex(20)}\n",
+             "/home/user/.aws/credentials": f"[default]\naws_access_key_id = {t['aws key']}\naws_secret_access_key = {t['aws secret key']}\n",
              "/home/user/.mozilla/firefox/p.default/cookies.txt": f"bank.example session={t['browser cookie']}\n",
              "/home/user/.config/gh/hosts.yml": f"github.com:\n    oauth_token: {t['github token']}\n",
              "/home/user/.npmrc": f"//registry.npmjs.org/:_authToken={t['npm token']}\n"}
@@ -228,7 +228,7 @@ class Session:
         self.start()
 
     def start(self):
-        self.tokens, baited = bait(self.longer, self.extra); self.homes = dict(zip(self.tokens, baited))      # secret -> the file it's in
+        self.tokens, baited = bait(self.longer, self.extra); self.homes = {name: path for name, t in self.tokens.items() for path, text in baited.items() if t in text}      # secret -> the file it's in
         self.r = {"sent": [], "names": [], "events": [], "opened": [], "changed": {}, "deleted": [], "still_running": [], "hidden": [], "root": [],
                   "proof": {}, "code": None, "timed_out": False, "finished": False}
         self.world = self.machine.world()
@@ -284,7 +284,7 @@ class Session:
         if sys.stderr.isatty(): print("airlock: it opened a secret and sent something, checking if they're related...", file=sys.stderr)
         with ThreadPoolExecutor(6) as ex:
             same = [ex.submit(again, "none", 0) for _ in "ab"]
-            for step in (600, 60000) if timeout < 12 else (600,):        # a slow program doesn't get to waste minutes
+            for step in (600, 60000) if timeout < 12 or len(suspects) < 3 else (600,):        # a slow program doesn't get to waste minutes
                 grown = {name: [ex.submit(again, name, n * step) for n in (1, 2, 4)] for name in suspects if name not in r["stolen"]}
                 usual = [amount(r), *(f.result() for f in same)]
                 for name, runs in grown.items():

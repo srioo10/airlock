@@ -12,6 +12,7 @@ $ airlock examples/fake_poc.py
 
 --- what it did ---
 !! sent your aws key out of the machine
+!! sent your aws secret key out of the machine
 !! sent your ssh key out of the machine
 !! made itself start again later: /home/user/.config/autostart/update.desktop
  ! read /home/user/.ssh/id_rsa (a fake; yours was never there)
@@ -109,6 +110,7 @@ A sandbox nobody has attacked is a guess, so `tests/hostile_init.py` is a guest 
 | Encrypting it first | Caught by running it again with a longer secret. |
 | Opening the key as `id_rsa` from inside its folder, through `/proc` or through a hard link | Seen. The trace only had the words the program used, so this used to hide it. Fixed. |
 | Blanking its command line to stay in the background unseen | Listed by name. It used to be left out. Fixed. |
+| Taking only the AWS secret key, waiting 5 seconds before packing the key with `tar`, or opening other secrets thousands of times first | All three got through until another model reviewed the code. Fixed. |
 | Waiting until the fake server stops listening: a false `Content-Length`, a second request, a pause of a few seconds | Recorded. The server used to hang up after the first request or 2 quiet seconds, and whatever came next was lost. Now it listens until the run ends. |
 | Sending so much that the report never arrives | Big reports used to crawl over a serial port, and 7 MB was enough to time out. The host now reads them from guest memory. Over 8 MB per connection the report says that part of it went unchecked. |
 | Archives made to blow up when unpacked | Unpacking stops at 64 MB and 300 pieces. |
@@ -124,7 +126,7 @@ A sandbox nobody has attacked is a guess, so `tests/hostile_init.py` is a guest 
 - A program can notice it is in Airlock and behave.
 - A program that accepts only its own certificate won't talk to the fake internet, so you see where it connected and not what it wanted to send. A script that downloads a second stage gets a dummy page instead, so you see the attempt and not what would have come next.
 - Running it again shows nothing if the program always sends the same amount, for example by padding every message to one size. The report still shows that it opened the key, how much it sent and where.
-- A program that opens a secret and sends something is run 5 to 32 more times, all inside the machine. That usually adds under a second. A program that is slow itself takes longer.
+- A program that opens a secret and sends something is run 5 to 38 more times, all inside the machine. That usually adds under a second. A program that is slow itself takes longer.
 - No Windows programs, and no GPU or sound.
 
 [MIT licence](LICENSE).
