@@ -40,8 +40,8 @@ for so in "$std"/lib-dynload/*.so; do libs "$so"; done
 for l in libnss_files libnss_dns libresolv; do cp -L /usr/lib64/$l.so.2 "$root/usr/lib64/" 2>/dev/null || cp -L /lib/x86_64-linux-gnu/$l.so.2 "$root/usr/lib64/" 2>/dev/null || true; done
 printf 'root:x:0:0::/root:/bin/bash\nuser:x:1000:1000::/home/user:/bin/bash\ndisplay:x:1001:1001::/run/fb:/bin/false\n' > "$root/etc/passwd"
 printf 'root:x:0:\nuser:x:1000:\n' > "$root/etc/group"
-echo 'nameserver 10.0.0.1' > "$root/etc/resolv.conf"; echo '127.0.0.1 localhost airlock' > "$root/etc/hosts"
-printf 'passwd: files\ngroup: files\nhosts: files dns\n' > "$root/etc/nsswitch.conf"; echo airlock > "$root/etc/hostname"
+echo 'nameserver 10.0.0.1' > "$root/etc/resolv.conf"; echo '127.0.0.1 localhost laptop' > "$root/etc/hosts"
+printf 'passwd: files\ngroup: files\nhosts: files dns\n' > "$root/etc/nsswitch.conf"; echo laptop > "$root/etc/hostname"
 install -m755 "$here/guest/init.py" "$root/init"; install -Dm644 "$here/guest/internet.py" "$root/usr/lib/airlock/internet.py"
 (cd "$root" && find . -print0 | cpio --null -o -H newc -R 0:0 --quiet | gzip -1) > "$out"
 echo "$out: $(du -h "$out" | cut -f1) ($v)"

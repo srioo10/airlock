@@ -70,6 +70,19 @@ Programs with a window get a real one on your desktop. Press **Checkpoint** befo
 
 The window is only pixels. The hypervisor copies the guest's screen out of its memory 30 times a second, and key presses go in as numbers, so the guest has no display protocol to attack.
 
+## It learns what's normal
+
+Run the same installer every week and Airlock gets to know it. When an update does something the program never did before, that line comes with a warning, even if nothing was stolen:
+
+```
+$ airlock ./install.sh
+ ! new, not in its 3 earlier runs: sent something to other.example:80
+```
+
+It remembers addresses, files, programs and how much goes where, in `~/.local/share/airlock`. Names that are random on every run don't count, and a program that does something different each time only gets a plain note. A red finding stays red however often it has been seen, and a run with one is never learned from.
+
+To test it I took 30 harmless scripts another model had written, let Airlock see each one run twice, then slipped in the kind of thing a hijacked update brings: a beacon, a name lookup that carries data, a dropped program, a look around. It noticed all 30, and it said nothing about the 30 that hadn't changed. After only one run it doesn't warn yet, it just notes. I wrote the additions myself. `tests/updates.py` repeats it in a minute.
+
 ## How it works
 
 1. **Freeze.** The guest boots, starts its services and writes to one I/O port. The hypervisor saves the CPU state and waits on a socket.

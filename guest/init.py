@@ -4,7 +4,7 @@
 It talks to the host over the second serial port, one JSON object per line. The program under test runs
 as an ordinary user, with a fake home, a fake internet and kernel tracing on.
 """
-import base64, ctypes, fcntl, json, mmap, os, re, resource, select, signal, stat, struct, subprocess, sys, termios, threading, time, tty
+import base64, ctypes, fcntl, json, mmap, os, re, resource, select, signal, socket, stat, struct, subprocess, sys, termios, threading, time, tty
 
 sys.path.insert(0, "/usr/lib/airlock")
 import internet
@@ -304,6 +304,7 @@ try:
     wire = Lines(wire)
     resource.setrlimit(resource.RLIMIT_NPROC, (256, 256))                 # inherited; root is exempt, a fork bomb is not
     internet.start(send)
+    socket.sethostname("laptop")                                         # a machine without a name is easy to spot, and lookups that use it fail
     if os.path.exists(p := "/proc/sys/kernel/io_uring_disabled"): open(p, "w").write("2")      # files opened that way would not be in the trace
     os.sched_setscheduler(0, os.SCHED_RR | os.SCHED_RESET_ON_FORK, os.sched_param(1))      # a busy program can't starve us
     open("/run/airlock", "w").close()                                    # lets examples check where they are

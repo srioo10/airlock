@@ -8,7 +8,7 @@ import argparse, base64, bz2, copy, fcntl, hashlib, json, lzma, os, re, secrets,
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import outside
+import habits, outside
 
 ROOT = Path(__file__).resolve().parent
 VMM, IMAGE, LINE_MAX, RUN_MAX = ROOT / "build/vmm", ROOT / "build/root.img", 32 << 20, 128 << 20
@@ -376,11 +376,11 @@ def command(target, args):
 def printable(b): return "".join(c if c.isprintable() or c in "\n\t" else "?" for c in b.decode(errors="replace"))
 
 
-def show(r):
+def show(r, new=()):
     tty = sys.stdout.isatty()
     mark = {"bad": "\033[31m!!\033[0m" if tty else "!!", "warn": "\033[33m !\033[0m" if tty else " !", "note": "  "}
     print("\n--- what it did ---")
-    for level, text in findings(r) or [("note", "nothing outside its own memory")]: print(mark[level], text)
+    for level, text in sorted([*new, *findings(r)], key=lambda f: ("bad", "warn", "note").index(f[0])) or [("note", "nothing outside its own memory")]: print(mark[level], clean(text, 400))
     if "outside_error" in r: print(f"   (no outside view: {clean(r['outside_error'])})")
     print(f"\nexit code {r['code']}{' (stopped: out of time)' if r['timed_out'] else ''}")
 
@@ -405,9 +405,11 @@ def main():
                 import window as w
                 r = w.run(s, Path(a.target).name)
             else: r = s.run()
+            usual = habits.Habits(habits.mask(Path(a.target).name), *a.args); new = usual.new(r)
+            if r["finished"] and not any(level == "bad" for level, _ in findings(r)): usual.learn(r)
             if a.json:
-                print(json.dumps({**r, "sent": [{**x, "data": base64.b64encode(x["data"]).decode()} for x in r["sent"]]}, indent=1)); break
-            show(r)
+                print(json.dumps({**r, "new": [t for _, t in new], "sent": [{**x, "data": base64.b64encode(x["data"]).decode()} for x in r["sent"]]}, indent=1)); break
+            show(r, new)
             where = a.keep
             choice = "" if where or not sys.stdin.isatty() else input("[k]eep files  [r]ewind  [b]urn it > ").strip().lower()[:1]
             if choice == "r": s.rewind(); continue
