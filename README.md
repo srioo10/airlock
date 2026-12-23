@@ -62,6 +62,31 @@ airlock --json ./thing             # for scripts; exit code 1 means something ba
 
 At the end you can keep the files, rewind and run it again, or burn it.
 
+## Your downloads go through it first
+
+Turn on the gate, and set `~/Downloads/held` as the download folder in your browser. Whatever you download, from any site, is locked until Airlock has tried it:
+
+- **Nothing bad seen:** it moves to `Downloads`.
+- **Something odd,** or something it couldn't check: it stays held, and the notification has a Keep and a Delete button.
+- **Caught stealing or hiding something:** it stays locked, and you can read what it did.
+
+```bash
+airlock gate on                    # and `off`
+airlock gate                       # what is held, and why
+airlock tool.zip                   # the same check by hand, also for a folder
+airlock ./tool python3 main.py     # run one command inside a folder
+```
+
+There is no list of known viruses. A zip is unpacked in the machine, the machine is frozen again, and every program found inside gets its own copy to run in: scripts, install hooks, `setup.py`, compiled programs, up to 46 of them. Python packages it needs are downloaded (so PyPI sees their names) and only ever started in the machine. Most downloads take 1 to 30 seconds.
+
+One run isn't enough. My first test thief got through, because it crashed for lack of an argument before it reached the line that steals. So each script runs a second time, pushed past its own errors, exits, waits and endless loops.
+
+It also looks for things that wait for you: a program named `invoice.pdf.sh`, macros, scripts inside a PDF, git hooks, an editor task that starts when you open the folder, files that unpack outside their own folder.
+
+`tests/downloads.py` has 34 downloads that attack, each in its own way, and 17 harmless ones. All 17 that steal were locked, the other 17 were held, and every harmless one went through. I wrote those myself. So I also gave it real projects from GitHub that it had never seen, 19 of them: it locked none, let 12 through and held 7. Three of the 7 were mistakes, fixed since, and the rest were things like Rust source that it can't build.
+
+A download that got through did nothing bad in the machine. That's not a promise that it never will.
+
 ## Windows, checkpoints and rewind
 
 Programs with a window get a real one on your desktop. Press **Checkpoint** before you do something risky and **Rewind** to go back to that moment, memory and all. Here I deleted the `.ssh` folder in a terminal (top), then pressed Rewind (bottom):
@@ -141,6 +166,6 @@ A sandbox nobody has attacked is a guess, so `tests/hostile_init.py` is a guest 
 - A program that accepts only its own certificate won't talk to the fake internet, so you see where it connected and not what it wanted to send. A script that downloads a second stage gets a dummy page instead, so you see the attempt and not what would have come next.
 - Running it again shows nothing if the program always sends the same amount, for example by padding every message to one size. The report still shows that it opened the key, how much it sent and where.
 - A program that opens a secret and sends something is run 5 to 38 more times, all inside the machine. That usually adds under a second. A program that is slow itself takes longer.
-- No Windows programs, and no GPU or sound.
+- No Windows programs, and no GPU or sound. The gate holds what it can't run, like `.exe`, JavaScript and source code that has to be built, and files over 400 MB.
 
 [MIT licence](LICENSE).

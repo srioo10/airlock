@@ -59,10 +59,10 @@ def symbol(name):
 
 
 class Guest:
-    def __init__(self, shared_file, init_task=0):
+    def __init__(self, shared_file, init_task=0, write=False):
         self.init_task = init_task
         with open(shared_file, "rb") as f: self.base, self.size, self.pid = struct.unpack("<QQI", f.read(20))
-        self.mem = open(f"/proc/{self.pid}/mem", "rb", buffering=0)
+        self.mem = open(f"/proc/{self.pid}/mem", "r+b" if write else "rb", buffering=0)
 
     def read(self, va, n):
         if va >= KTEXT: pa = va - KTEXT
@@ -76,6 +76,16 @@ class Guest:
     def page(self, number):
         if type(number) is not int or not 0 <= number < self.size >> 12: raise ValueError("outside guest RAM")
         self.mem.seek(self.base + (number << 12)); return self.mem.read(4096)
+
+    def fill(self, runs, data):
+        """Put data into pages the guest set aside for it, given as [first, how many]."""
+        at = 0
+        for first, n in runs:
+            if type(first) is not int or type(n) is not int or not 0 <= first < first + n <= self.size >> 12: raise ValueError("outside guest RAM")
+            part = data[at:at + (n << 12)]; self.mem.seek(self.base + (first << 12))
+            if part and self.mem.write(part) != len(part): raise OSError("short write")
+            at += len(part)
+        if at < len(data): raise ValueError("too few pages")
 
     def u64(self, va): return struct.unpack("<Q", self.read(va, 8))[0]
     def u32(self, va): return struct.unpack("<I", self.read(va, 4))[0]

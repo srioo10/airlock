@@ -63,7 +63,7 @@ printf 'root:x:0:0::/root:/bin/bash\nuser:x:1000:1000::/home/user:/bin/bash\ndis
 printf 'root:x:0:\nuser:x:1000:\n' > "$root/etc/group"
 echo 'nameserver 10.0.0.1' > "$root/etc/resolv.conf"; echo '127.0.0.1 localhost laptop' > "$root/etc/hosts"
 printf 'passwd: files\ngroup: files\nhosts: files dns\n' > "$root/etc/nsswitch.conf"; echo laptop > "$root/etc/hostname"
-install -m755 "$here/guest/init.py" "$root/init"; install -Dm644 "$here/guest/internet.py" "$root/usr/lib/airlock/internet.py"
+install -m755 "$here/guest/init.py" "$root/init"; for f in internet look push; do install -Dm644 "$here/guest/$f.py" "$root/usr/lib/airlock/$f.py"; done; install -Dm644 "$here/guest/push.sh" "$root/usr/lib/airlock/push.sh"
 size=$(du -sm "$root" | cut -f1); [ "$size" -lt 380 ] || { echo "mkroot: the guest came out at $size MB and has room for 380. The biggest parts:" >&2; du -xm --max-depth=4 "$root" | sort -n | tail -8 >&2; exit 1; }
 (cd "$root" && find . -print0 | cpio --null -o -H newc -R 0:0 --quiet | gzip -1) > "$out"
 echo "$out: $(du -h "$out" | cut -f1) ($v)"

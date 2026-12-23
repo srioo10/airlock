@@ -4,7 +4,7 @@
 It talks to the host over the second serial port, one JSON object per line. The program under test runs
 as an ordinary user, with a fake home, a fake internet and kernel tracing on.
 """
-import base64, ctypes, fcntl, json, mmap, os, re, resource, select, signal, socket, stat, struct, subprocess, sys, termios, threading, time, tty
+import base64, ctypes, fcntl, hashlib, json, mmap, os, re, resource, select, signal, socket, stat, struct, subprocess, sys, tempfile, termios, threading, time, tty
 
 sys.path.insert(0, "/usr/lib/airlock")
 import internet
@@ -24,7 +24,7 @@ def mount(kind, at, opts=""):
         raise OSError(ctypes.get_errno(), f"mount {at}")
 
 
-kept = []
+kept, window = [], None
 
 
 def send(**msg):
@@ -44,6 +44,15 @@ def pages_of(m, size):
     n = (size + 4095) // 4096
     with open("/proc/self/pagemap", "rb") as p:
         p.seek(at // 4096 * 8); return [x & (1 << 55) - 1 for x in struct.unpack(f"<{n}Q", p.read(n * 8))]
+
+
+def runs_of(pages):
+    """Page numbers as [first, how many], because most of them are neighbours."""
+    out = []
+    for p in pages:
+        if out and p == sum(out[-1]): out[-1][1] += 1
+        else: out.append([p, 1])
+    return out
 
 
 def recv():
@@ -73,6 +82,15 @@ def reseed(seed_hex):
         fcntl.ioctl(r, 0x5207)                                                           # RNDRESEEDCRNG
 
 
+def pour(f, size, digest):
+    """A big file. The serial port is far too slow for it, so the host writes it straight into our memory, a piece at a time."""
+    global window
+    window = window or mmap.mmap(-1, 16 << 20); have = hashlib.sha256(); send(type="window", runs=runs_of(pages_of(window, len(window))))
+    while size > 0:
+        n = recv()["filled"]; have.update(memoryview(window)[:n]); f.write(memoryview(window)[:n]); size -= n; send(type="next")
+    if have.hexdigest() != digest: raise OSError("the file did not arrive whole")
+
+
 def put_files(files):
     for path, b64 in files.items():
         path = os.path.normpath(os.path.join(WORK, path))
@@ -80,7 +98,9 @@ def put_files(files):
         missing = []
         while not os.path.isdir(d): missing.append(d); d = os.path.dirname(d)
         for d in reversed(missing): os.mkdir(d); os.chown(d, UID, UID)
-        with open(path, "wb") as f: f.write(base64.b64decode(b64))
+        with open(path, "wb") as f:
+            if isinstance(b64, str): f.write(base64.b64decode(b64))
+            else: pour(f, *b64)
         os.chmod(path, 0o755 if path.startswith(WORK) else 0o600)
         os.chown(path, UID, UID)
 
@@ -231,6 +251,18 @@ def others(pid):
     return out
 
 
+def prepare(order):
+    """Something that has to happen first, like unpacking. Then the machine is frozen again, and every copy starts from here."""
+    with tempfile.TemporaryFile() as said:             # not a pipe: something left running could hold that open
+        p = subprocess.Popen(order["argv"], cwd=WORK, env={"HOME": HOME, "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}, user=UID, group=UID, extra_groups=[], start_new_session=True, stdin=subprocess.DEVNULL, stdout=said, stderr=subprocess.STDOUT)
+        try: p.wait(order.get("timeout", 20))
+        except subprocess.TimeoutExpired: p.kill(); p.wait()
+        said.seek(0); out = said.read(8 << 20)
+    while others(0): subprocess.run(["/usr/bin/pkill", "-KILL", "-u", str(UID)]); time.sleep(0.01)      # nothing from the unpacking gets to stay
+    send(type="prepared", data=base64.b64encode(out).decode(), code=p.returncode); send(type="frozen"); freeze()
+    order = recv(); reseed(order["seed"]); put_files(order.get("files", {})); return order
+
+
 def run(order):
     internet.quiet = order.get("quiet") is True
     before, bait = snapshot_files(), Bait(p for p in order.get("files", {}) if p.startswith(HOME))
@@ -238,7 +270,7 @@ def run(order):
     env = {"HOME": HOME, "USER": "user", "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "TERM": "dumb", "PYTHONUNBUFFERED": "1",
            "DISPLAY": ":0", "XDG_RUNTIME_DIR": "/tmp", **order.get("env", {})}
     start, deadline = time.monotonic(), order.get("timeout", 20)
-    p = subprocess.Popen(order["argv"], cwd=WORK, env=env, user=UID, group=UID, extra_groups=[], start_new_session=True,
+    p = subprocess.Popen(order["argv"], cwd=order.get("cwd") or WORK, env=env, user=UID, group=UID, extra_groups=[], start_new_session=True,
                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     os.set_blocking(p.stdout.fileno(), False)
     total, ended, reading, look, got, quiet = 0, None, True, 0, 0, 0          # got: bytes sent out so far; quiet: when that last changed
@@ -317,6 +349,7 @@ try:
     time.sleep(0.3)
     freeze()
     order = recv(); reseed(order["seed"]); put_files(order.get("files", {}))
+    while order.get("prepare"): order = prepare(order)
     send(type="ready", screen=screen and screen.info, init_task=init_task)      # sent before the program starts, so it can't have touched this
     run(order)
 except BaseException:

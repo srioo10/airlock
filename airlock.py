@@ -2,9 +2,12 @@
 """airlock: run something you don't trust in a throwaway Linux machine and see what it tried to do.
 
     ./airlock.py ./exploit.py arg1 arg2
+    ./airlock.py tool.zip                      a folder or an archive: tries every program in it
+    ./airlock.py ./tool python3 main.py        runs a command inside the folder
+    ./airlock.py gate                          checks your downloads before you can open them
     ./airlock.py --keep out/ -- bash -c 'curl http://example.com | sh'
 """
-import argparse, base64, bz2, copy, fcntl, hashlib, json, lzma, os, re, secrets, shutil, socket, subprocess, struct, sys, tempfile, threading, time, zlib
+import argparse, base64, bz2, contextlib, copy, fcntl, hashlib, json, lzma, os, re, secrets, shutil, socket, subprocess, struct, sys, tempfile, threading, time, zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -21,7 +24,7 @@ class Machine:
     warm=True shares one machine between commands: the first call boots it, later calls start in milliseconds,
     and it switches itself off after half an hour without use."""
 
-    def __init__(self, ram_mb=1024, timeout=3600, warm=False, image=IMAGE):
+    def __init__(self, ram_mb=3072, timeout=3600, warm=False, image=IMAGE):
         self.proc = None
         if not warm:
             self.dir = tempfile.mkdtemp(prefix="airlock-"); self.sock = f"{self.dir}/0"
@@ -66,7 +69,7 @@ class World:
 
     def __init__(self, sock, tmp):
         self.tmp, name = tmp, f"{tmp}/{secrets.token_hex(6)}"
-        self.next, self.shared = name, name + ".screen"
+        self.next, self.shared, self.big = name, name + ".screen", []
         os.close(os.open(self.shared, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
         self.s = socket.socket(socket.AF_UNIX)
         for _ in range(400):                          # a machine that just froze may still be writing its state down
@@ -78,10 +81,19 @@ class World:
 
     def send(self, **msg): self.s.sendall(json.dumps(msg).encode() + b"\n")
 
-    def order(self, argv=None, files=None, env=None, timeout=20, quiet=False):
-        """First message after a wake: fresh randomness, files to place, what to run."""
-        self.send(seed=secrets.token_hex(32), argv=argv, env=env or {}, timeout=timeout, quiet=quiet,
-                  files={k: base64.b64encode(v if isinstance(v, bytes) else v.encode()).decode() for k, v in (files or {}).items()})
+    def order(self, argv=None, files=None, env=None, timeout=20, quiet=False, cwd=None, prepare=False):
+        """First message after a wake: fresh randomness, files to place, what to run. Big files follow through the guest's memory, see fill()."""
+        files = {k: v if isinstance(v, bytes) else v.encode() for k, v in (files or {}).items()}; self.big = [v for v in files.values() if len(v) > 16384]
+        self.send(seed=secrets.token_hex(32), argv=argv, env=env or {}, timeout=timeout, quiet=quiet, cwd=cwd, prepare=prepare,
+                  files={k: [len(v), hashlib.sha256(v).hexdigest()] if len(v) > 16384 else base64.b64encode(v).decode() for k, v in files.items()})
+
+    def fill(self, runs):
+        """The guest has set pages aside for the next big file. Write it there, 16 MB at a time."""
+        data = self.big.pop(0); g = outside.Guest(self.shared, write=True)
+        with g.mem:
+            for at in range(0, len(data), 16 << 20):
+                part = data[at:at + (16 << 20)]; g.fill(runs, part); self.send(filled=len(part))
+                if json.loads(self.f.readline(LINE_MAX)) != {"type": "next"}: raise ValueError("out of step")
 
     def __iter__(self):
         """The guest is hostile: stop at the first thing that is not a message of sane size."""
@@ -92,12 +104,13 @@ class World:
             if not line.endswith(b"\n"): return
             try:
                 msg = json.loads(line)
-                if isinstance(msg, dict) and "pages" in msg: msg = json.loads(self.big(msg["pages"], msg["size"]))
-            except (ValueError, RecursionError, KeyError, TypeError, OSError, struct.error): return
+                if isinstance(msg, dict) and "pages" in msg: msg = json.loads(self.collect(msg["pages"], msg["size"]))
+                if isinstance(msg, dict) and msg.get("type") == "window": self.fill(msg["runs"]); continue
+            except (ValueError, RecursionError, LookupError, TypeError, OSError, struct.error): return
             if not isinstance(msg, dict): return
             yield msg
 
-    def big(self, pages, size):
+    def collect(self, pages, size):
         """A long message, which the guest leaves in its own memory for us to pick up."""
         if not (type(size) is int and 0 < size <= min(LINE_MAX, self.budget) and len(pages) == (size + 4095) // 4096): raise ValueError("size")
         self.budget -= size
@@ -114,6 +127,27 @@ class World:
         self.cut(); self.s.close()
         for p in (self.shared, self.next): Path(p).unlink(missing_ok=True)
 
+    def __enter__(self): return self
+    def __exit__(self, *_): self.close()
+
+
+class Prepared:
+    """A machine where something was done first, like unpacking a download, and that was then frozen again. Take copies of it like of any other."""
+
+    def __init__(self, machine, argv, files, timeout=20):
+        self.w, self.said = machine.world(), None
+        stop = threading.Timer(timeout + 20, self.w.cut); stop.daemon = True; stop.start()
+        try:
+            self.w.order(argv, files, timeout=timeout, prepare=True)
+            for m in self.w:
+                if m.get("type") == "prepared" and self.said is None: self.said = base64.b64decode(m["data"])
+                elif m.get("type") == "frozen" and self.said is not None: return
+            raise RuntimeError("the machine stopped while it was getting ready")
+        except BaseException: self.w.close(); raise
+        finally: stop.cancel()
+
+    def world(self): return self.w.fork()
+    def close(self): self.w.close()
     def __enter__(self): return self
     def __exit__(self, *_): self.close()
 
@@ -218,8 +252,8 @@ def in_step(usual, runs, step):
 class Session:
     """One program in one world, with checkpoints to go back to."""
 
-    def __init__(self, machine, argv, files, timeout=20, on_output=lambda b: None, longer=None, extra=0):
-        self.machine, self.argv, self.files, self.timeout, self.on_output, self.longer, self.extra = machine, argv, files, timeout, on_output, longer, extra
+    def __init__(self, machine, argv, files, timeout=20, on_output=lambda b: None, longer=None, extra=0, cwd=None, env=None):
+        self.machine, self.argv, self.files, self.timeout, self.on_output, self.longer, self.extra, self.cwd, self.env = machine, argv, files, timeout, on_output, longer, extra, cwd, env
         self.saved, self.frozen = [], []              # reports and worlds at each checkpoint
         self.asked = self.late = False; self.init_task = 0
         self.start()
@@ -229,7 +263,7 @@ class Session:
         self.r = {"sent": [], "names": [], "events": [], "opened": [], "told": 0, "changed": {}, "deleted": [], "still_running": [], "hidden": [], "root": [],
                   "proof": {}, "code": None, "timed_out": False, "finished": False}
         self.world = self.machine.world()
-        self.world.order(self.argv, {**baited, **self.files}, timeout=self.timeout, quiet=bool(self.longer))
+        self.world.order(self.argv, {**baited, **self.files}, timeout=self.timeout, quiet=bool(self.longer), cwd=self.cwd, env=self.env)
 
     def checkpoint(self): self.asked = True; self.world.send(checkpoint=True)
 
@@ -278,7 +312,7 @@ class Session:
         suspects = [name for name, path in self.homes.items() if name not in r["stolen"] and path in r["opened"]]
         if not suspects or not r["finished"] or not r["told"]: return
         def again(name, extra):
-            with Session(self.machine, self.argv, self.files, timeout, longer=name, extra=extra) as s: x = s.run(); return x["told"] if x["finished"] and x["timed_out"] == r["timed_out"] else None
+            with Session(self.machine, self.argv, self.files, timeout, longer=name, extra=extra, cwd=self.cwd, env=self.env) as s: x = s.run(); return x["told"] if x["finished"] and x["timed_out"] == r["timed_out"] else None
         if sys.stderr.isatty(): print("airlock: it opened a secret and sent something, checking if they're related...", file=sys.stderr)
         with ThreadPoolExecutor(6) as ex:
             same = [ex.submit(again, "none", 0) for _ in "ab"]
@@ -319,10 +353,11 @@ class Session:
     def __exit__(self, *_): self.close()
 
 
-def inspect(machine, argv, files, timeout=20, on_output=lambda b: None):
-    with Session(machine, argv, files, timeout, on_output) as s: return s.run()
+def inspect(machine, argv, files, timeout=20, on_output=lambda b: None, cwd=None, env=None):
+    with Session(machine, argv, files, timeout, on_output, cwd=cwd, env=env) as s: return s.run()
 
 
+ARCHIVE = re.compile(r"\.(zip|tar|tgz|tbz2?|txz|tar\.\w+|whl)$")
 AUTOSTART = re.compile(r"/(\.bashrc|\.bash_profile|\.profile|\.zshrc|config\.fish|authorized_keys)$|/\.config/(autostart|systemd)/|/(cron|init)\.d/|/crontab|/spool/(cron|at)/")
 
 
@@ -388,7 +423,18 @@ def show(r, new=()):
     print(f"\nexit code {r['code']}{' (stopped: out of time)' if r['timed_out'] else ''}")
 
 
+def open_up(m, target, a):
+    """A folder or an archive. With a command, run that in it. Without one, try everything in it that can be started."""
+    import gate
+    p = Path(target); data = gate.packed(p) if p.is_dir() else p.read_bytes(); name = p.resolve().name + ".tar" * p.is_dir()
+    if a.args: box, d = gate.look(m, name, data); return box, d["root"]
+    v = gate.check(name, data, m); print(json.dumps(v, indent=1) if a.json else gate.words(v)); sys.exit(v["level"] == "bad")
+
+
 def main():
+    if sys.argv[1:2] == ["gate"]:
+        import gate
+        return gate.main(sys.argv[2:])
     ap = argparse.ArgumentParser(prog="airlock", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--window", action="store_true", help="show the program's window (automatic for PDFs and images)")
     ap.add_argument("--keep", metavar="DIR", help="copy files it created or changed here, then burn")
@@ -398,11 +444,14 @@ def main():
     ap.add_argument("--cold", action="store_true", help="boot a machine just for this run")
     ap.add_argument("target"); ap.add_argument("args", nargs=argparse.REMAINDER)
     a = ap.parse_args()
-    argv, files, window = command(a.target, a.args); window |= a.window
+    box, cwd, base = contextlib.nullcontext(), None, Machine(warm=not a.cold)
+    if Path(a.target).is_dir() or Path(a.target).is_file() and ARCHIVE.search(a.target.lower()): box, cwd = open_up(base, a.target, a); argv, files, window = a.args, {}, False
+    else: argv, files, window = command(a.target, a.args)
+    window |= a.window
     files.update({f"/work/{Path(f).name}": Path(f).read_bytes() for f in a.extra})
     stream = sys.stderr if a.json else sys.stdout
     on_output = lambda b: (stream.write(printable(b)), stream.flush())
-    with Machine(warm=not a.cold) as m, Session(m, argv, files, a.timeout or (3600 if window else 20), on_output) as s:
+    with base, box, Session(box if cwd else base, argv, files, a.timeout or (3600 if window else 20), on_output, cwd=cwd) as s:
         while True:
             if window:
                 import window as w
