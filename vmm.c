@@ -476,6 +476,7 @@ static void freeze(char *path, size_t path_size) {
         }
         close(s);
         prctl(PR_SET_PDEATHSIG, SIGKILL);
+        prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY);      // Ubuntu lets only a parent look at our memory, and that may be a command that is long gone
         if (m.com[1].in >= 0) close(m.com[1].in);
         alarm(timeout_s);
         char line[2 * sizeof(struct sockaddr_un)];

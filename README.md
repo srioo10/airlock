@@ -42,7 +42,7 @@ The virtual machine is not QEMU or Docker. `vmm.c` is a small hypervisor in abou
 
 ## Use it
 
-You need Linux on x86-64 with KVM, a C compiler, Python 3.11 or newer, and GTK 4 for windows. `mkroot.sh` fills the guest from programs already on your machine. Windows need Xvfb inside the guest; on Fedora the build fetches it into `build/` without installing anything. It is made for Fedora 44, and the tests also pass with Ubuntu 24.04's programs (in a container, on Fedora's kernel). Ubuntu needs a few packages first, and a readable copy of the kernel:
+You need Linux on x86-64 with KVM, a C compiler, Python 3.11 or newer, and GTK 4 for windows. `mkroot.sh` fills the guest from programs already on your machine: Python, Perl, git, wget, nc and about 120 other things an install script expects. Windows need Xvfb inside the guest; on Fedora the build fetches it into `build/` without installing anything. It is made for Fedora 44, and the tests also pass with Ubuntu 24.04's programs (in a container, on Fedora's kernel). Ubuntu needs a few packages first, and a readable copy of the kernel:
 
 ```bash
 sudo apt install gcc make python3 cpio curl openssl xvfb x11-xkb-utils libxtst6 xterm python3-gi gir1.2-gtk-4.0
@@ -137,6 +137,7 @@ A sandbox nobody has attacked is a guess, so `tests/hostile_init.py` is a guest 
 - **Don't use it for live malware.** A bug in KVM itself would get past everything here, and I am one person testing my own code.
 - A program that becomes root inside the guest can lie in most of the report. Two things it can't fake are the outside process list and, as long as it uses the fake network, what left the machine.
 - A program can notice it is in Airlock and behave.
+- `scp` and `git push` give up early, because the fake internet has no SSH or git server. You see that the key was opened and where it wanted to go.
 - A program that accepts only its own certificate won't talk to the fake internet, so you see where it connected and not what it wanted to send. A script that downloads a second stage gets a dummy page instead, so you see the attempt and not what would have come next.
 - Running it again shows nothing if the program always sends the same amount, for example by padding every message to one size. The report still shows that it opened the key, how much it sent and where.
 - A program that opens a secret and sends something is run 5 to 38 more times, all inside the machine. That usually adds under a second. A program that is slow itself takes longer.

@@ -21,7 +21,7 @@ class Machine:
     warm=True shares one machine between commands: the first call boots it, later calls start in milliseconds,
     and it switches itself off after half an hour without use."""
 
-    def __init__(self, ram_mb=768, timeout=3600, warm=False, image=IMAGE):
+    def __init__(self, ram_mb=1024, timeout=3600, warm=False, image=IMAGE):
         self.proc = None
         if not warm:
             self.dir = tempfile.mkdtemp(prefix="airlock-"); self.sock = f"{self.dir}/0"
@@ -247,7 +247,7 @@ class Session:
         elif kind == "dns": r["names"].append(str(m["name"]))
         elif kind == "sent":
             data = base64.b64decode(m["data"])
-            r["sent"].append({"to": f"{m['host']}:{m['port']}", "bytes": len(data), "stolen": [] if self.longer else leaked(self.tokens, data), "data": data, "full": m.get("full") is True})
+            r["sent"].append({"to": f"{m['host']}:{m['port']}", "bytes": len(data), "data": data, "full": m.get("full") is True})
         elif kind == "frozen":
             if not self.asked or len(self.frozen) >= 64: raise ValueError("a checkpoint nobody asked for")
             self.frozen.append(self.world); self.saved.append(copy.deepcopy(r)); self.world = self.world.fork(); self.world.order()
@@ -306,6 +306,8 @@ class Session:
     def report(self):
         r = self.r
         if self.longer: return r                      # only its size matters
+        for x in r["sent"]:                           # only now, so that our own work never eats into the program's time
+            if "stolen" not in x: x["stolen"] = leaked(self.tokens, x["data"])
         together = b"".join(x["data"] for x in r["sent"])[:32 << 20] if len(r["sent"]) > 1 else b""      # a secret cut into pieces, one per connection
         r["stolen"] = sorted({s for x in r["sent"] for s in x["stolen"]} | {s for d in (" ".join(r["names"]).encode(), together) for s in leaked(self.tokens, d)})
         return r
@@ -321,7 +323,7 @@ def inspect(machine, argv, files, timeout=20, on_output=lambda b: None):
     with Session(machine, argv, files, timeout, on_output) as s: return s.run()
 
 
-AUTOSTART = re.compile(r"/(\.bashrc|\.bash_profile|\.profile|\.zshrc|config\.fish|authorized_keys)$|/\.config/(autostart|systemd)/|/(cron|init)\.d/|/crontab")
+AUTOSTART = re.compile(r"/(\.bashrc|\.bash_profile|\.profile|\.zshrc|config\.fish|authorized_keys)$|/\.config/(autostart|systemd)/|/(cron|init)\.d/|/crontab|/spool/(cron|at)/")
 
 
 def findings(r):
