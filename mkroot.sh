@@ -20,8 +20,8 @@ for b in python3 bash sh ls cat cp mv rm mkdir chmod ln env id uname date sleep 
 for b in true false test [ seq dirname basename mktemp uniq xargs tee stat readlink realpath install which cmp diff patch du df ps pgrep pkill kill free uptime watch nohup timeout wget whoami hostname \
          tac rev paste expr printf yes nproc od xxd hexdump md5sum sha1sum sha256sum sha512sum base32 cksum getent chown chgrp truncate shuf nl split fold comm join tty stty dd mkfifo sync rmdir unlink \
          unzip zip xz bzip2 zstd perl git make nc ncat socat telnet ssh scp ssh-keygen file strings egrep fgrep zcat gunzip less more vi nano who groups lsof ss mount umount flock setsid script getopt jq \
-         numfmt tsort logger printenv pwd sqlite3 gpg dig host; do add "$b" 2>/dev/null || true; done
-for d in $(perl -e 'print join " ", grep { m{^/usr/(lib|share)} && !/local|vendor/ } @INC' 2>/dev/null || true); do [ ! -d "$d" ] || { mkdir -p "$root$d"; tar -C "$d" -h --exclude=vendor_perl --exclude=pod --exclude='*.pod' --exclude=unicore/lib -cf - . 2>/dev/null | tar -C "$root$d" -xf -; } || true; done
+         numfmt tsort logger printenv pwd sqlite3 gpg dig host; do PATH=/usr/bin:/usr/sbin:/bin add "$b" 2>/dev/null || true; done
+for d in $(perl -MConfig -e 'print "$Config{privlibexp} $Config{archlibexp}"' 2>/dev/null || true); do [ ! -d "$d" ] || { mkdir -p "$root$d"; tar -C "$d" -h --exclude=vendor_perl --exclude=pod --exclude='*.pod' --exclude=unicore/lib -cf - . 2>/dev/null | tar -C "$root$d" -xf -; } || true; done
 perl -e 'for (qw(Carp Exporter POSIX Socket IO::Socket::INET IO::Socket::IP IO::Select HTTP::Tiny JSON::PP MIME::Base64 Digest::SHA Digest::MD5 File::Temp File::Path File::Copy File::Find Getopt::Long Data::Dumper Encode Time::HiRes
   Time::Local List::Util Storable Cwd Sys::Hostname IPC::Open3 Term::ANSIColor)) { eval "require $_" } print "$_\n" for grep { -f } values %INC, @DynaLoader::dl_shared_objects' 2>/dev/null | while read -r f; do [ -e "$root$f" ] || install -Dm755 "$f" "$root$f"; done || true      # Fedora keeps parts of Perl itself among the add-ons
 g=$(git --exec-path 2>/dev/null || true); if [ -x "$g/git-remote-https" ]; then mkdir -p "$root$g"; mkdir -p "$root/usr/share/git-core/templates"; for b in git-remote-http git-remote-https git-http-push; do cp -L "$g/$b" "$root$g/"; done; libs "$g/git-remote-https"; fi
@@ -64,5 +64,6 @@ printf 'root:x:0:\nuser:x:1000:\n' > "$root/etc/group"
 echo 'nameserver 10.0.0.1' > "$root/etc/resolv.conf"; echo '127.0.0.1 localhost laptop' > "$root/etc/hosts"
 printf 'passwd: files\ngroup: files\nhosts: files dns\n' > "$root/etc/nsswitch.conf"; echo laptop > "$root/etc/hostname"
 install -m755 "$here/guest/init.py" "$root/init"; install -Dm644 "$here/guest/internet.py" "$root/usr/lib/airlock/internet.py"
+size=$(du -sm "$root" | cut -f1); [ "$size" -lt 380 ] || { echo "mkroot: the guest came out at $size MB and has room for 380. The biggest parts:" >&2; du -xm --max-depth=4 "$root" | sort -n | tail -8 >&2; exit 1; }
 (cd "$root" && find . -print0 | cpio --null -o -H newc -R 0:0 --quiet | gzip -1) > "$out"
 echo "$out: $(du -h "$out" | cut -f1) ($v)"

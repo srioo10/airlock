@@ -342,6 +342,7 @@ def findings(r):
     out += [("note", f"looked up {clean(n)}") for n in r["names"]]
     out += [("note", f"{'created' if c['new'] else 'changed'} {clean(p)}") for p, c in r["changed"].items() if not AUTOSTART.search(p)]
     out += [("note", f"ran {clean(p)}") for k, p in r["events"] if k == "exec"][:15]
+    if r.get("code") == 127: out.append(("warn", "stopped at a program this machine doesn't have, so you haven't seen everything it does"))
     if "outside_error" in r: out.append(("bad", "no view from outside the machine, so a hidden process would not show"))
     if not r["finished"]: out.insert(0, ("bad", "the machine stopped before it could report; treat this as hostile"))
     return sorted(out, key=lambda f: ("bad", "warn", "note").index(f[0]))
