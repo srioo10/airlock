@@ -531,7 +531,9 @@ int main(int argc, char **argv) {
     m.com[0] = (struct uart){.irq = 4, .in = -1, .out = 2};
     m.com[1] = (struct uart){.irq = 3, .in = -1, .out = -1};
     create_vm();
-    load_linux(kernel, initrd, "console=ttyS0 quiet acpi=off pci=off nokaslr reboot=k panic=-1");
+    char cmdline[256];      // files live in memory. Left alone, a kernel gives them half of what it thinks it has, and Ubuntu's thinks it has very little
+    snprintf(cmdline, sizeof cmdline, "console=ttyS0 quiet acpi=off pci=off nokaslr reboot=k panic=-1 initramfs_options=size=%zum", (m.ram_size >> 20) * 5 / 8);
+    load_linux(kernel, initrd, cmdline);
     char dir[sizeof path];
     strcpy(dir, path);
     char *slash = strrchr(dir, '/');
