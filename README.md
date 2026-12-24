@@ -75,8 +75,8 @@ At the end you can keep the files, rewind and run it again, or burn it.
 Turn on the gate, and set `~/Downloads/held` as the download folder in your browser. Whatever you download, from any site, is locked until Airlock has tried it:
 
 - **Nothing bad seen:** it moves to `Downloads`.
-- **Something odd,** or something it couldn't check: it stays held, and the notification has a Keep and a Delete button.
-- **Caught stealing or hiding something,** or a program in it wouldn't start: it stays locked, and you can read why.
+- **Something odd,** something it couldn't check, or a program that wouldn't start: it stays held, and the notification has a Keep and a Delete button.
+- **Caught stealing or hiding something:** it stays locked, and you can read what it did.
 
 ```bash
 airlock gate on                    # and `off`

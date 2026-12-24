@@ -211,7 +211,7 @@ class NeverStarted(unittest.TestCase):
             self.assertIn("nosuch.py", json.loads(go("--json", "nosuch.py").stdout)["unstarted"]); self.assertEqual(os.listdir(d), [], "it started a machine for nothing")
         p = subprocess.run([sys.executable, str(ROOT / "airlock.py"), "no-such-tool"], capture_output=True, text=True, stdin=subprocess.DEVNULL); self.assertEqual(p.returncode, 3, p.stdout); self.assertIn("never started", p.stdout); self.assertNotIn("hostile", p.stdout)
 
-    def test_the_gate_never_lets_it_through(self):
+    def test_the_gate_never_lets_it_through_by_itself(self):
         """Not even when everything else in the download is fine."""
         import gate, downloads as d
         dead = bytearray(d.compiled("int main(){return 0;}")); at = dead.index(b"/lib64/ld-linux"); dead[at:at + 6] = b"/nope/"
@@ -556,6 +556,14 @@ class Downloads(unittest.TestCase):
         self.assertEqual(self.gate("keep", "--anyway", "bad.py").returncode, 0); self.assertEqual((self.dl / "bad.py").read_text(), self.THIEF)
         (self.home / "click").write_text("drop\n"); odd = self.held / "x.pdf.sh"; odd.write_text("echo hi\n"); self.until(lambda: "x.pdf.sh is held" in self.told() and not odd.exists())          # the Delete button
         (self.home / "click").write_text("keep\n"); odd.write_text("echo hi\n"); self.until(lambda: (self.dl / "x.pdf.sh").exists())          # the Keep button
+
+    def test_what_would_not_start_waits_for_you(self):
+        import gate, downloads as d
+        g = gate.Gate(self.dl, tell=lambda *a: None); dead = bytearray(d.compiled("int main(){return 0;}")); at = dead.index(b"/lib64/ld-linux"); dead[at:at + 6] = b"/nope/"
+        (self.held / "dead").write_bytes(dead); v = g.take("dead"); self.assertEqual(v["level"], "shut", v["why"]); self.assertTrue((self.held / "dead").exists()); self.assertFalse((self.dl / "dead").exists())
+        with unittest.mock.patch("subprocess.run", return_value=unittest.mock.Mock(stdout="")) as run, unittest.mock.patch("threading.Thread", side_effect=lambda target, **k: unittest.mock.Mock(start=target)): gate.notify(g, v, self.held)
+        said = " ".join(run.call_args[0][0]); self.assertIn("dead is held", said); self.assertIn("nobody has seen what it does", said); self.assertIn("--action=keep=Keep", said)
+        g.keep("dead"); self.assertEqual((self.dl / "dead").read_bytes(), bytes(dead))
 
     def test_a_file_that_changed_after_the_check_is_not_let_through(self):
         import gate

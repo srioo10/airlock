@@ -205,7 +205,7 @@ class Gate:
         """Move it to Downloads, without ever replacing what's there."""
         p, v = self.held / name, self.known(name)
         if not v: raise SystemExit(f"{name} hasn't been checked yet")
-        if v["level"] in ("bad", "shut") and not anyway: raise SystemExit(f"{name} {'was caught doing something bad' if v['level'] == 'bad' else 'could not be started, so nobody has seen what it does'}. If you're sure: airlock gate keep --anyway {name!r}")
+        if v["level"] == "bad" and not anyway: raise SystemExit(f"{name} was caught doing something bad. If you're sure: airlock gate keep --anyway {name!r}")
         stem, dot, ext = name.partition("."); n = 0
         while True:
             to = self.to / (name if not n else f"{stem} ({n}){dot}{ext}"); n += 1
@@ -238,10 +238,10 @@ class Gate:
 def notify(gate, v, where):
     """A notification, with buttons for what's held. It waits for your click on its own thread."""
     c = lambda t, n=160: html.escape(airlock.clean(t, n)); name = c(v["name"], 80); level = v["level"]
-    title = {"fine": f"{name} is in Downloads", "odd": f"{name} is held", "part": f"{name} is held", "shut": f"{name} is locked", "bad": f"{name} is locked"}[level]
-    lead = {"fine": "", "odd": "Something about it is odd:\n", "part": "I couldn't check all of it:\n", "shut": "It wouldn't start in the test machine:\n", "bad": "Caught in the test machine:\n"}[level]
+    title = {"fine": f"{name} is in Downloads", "odd": f"{name} is held", "part": f"{name} is held", "shut": f"{name} is held", "bad": f"{name} is locked"}[level]
+    lead = {"fine": "", "odd": "Something about it is odd:\n", "part": "I couldn't check all of it:\n", "shut": "It wouldn't start in the test machine, so nobody has seen what it does:\n", "bad": "Caught in the test machine:\n"}[level]
     first = [t for l, t in v["why"] if l == level][:3]; body = lead + "\n".join(c(t) for t in first) if first else c(summary(v))
-    buttons = ([] if level == "fine" else ["--action=drop=Delete"] + ["--action=keep=Keep"] * (level not in ("bad", "shut"))) + ["--action=show=What it did"] * bool(v["ran"] or first)
+    buttons = ([] if level == "fine" else ["--action=drop=Delete"] + ["--action=keep=Keep"] * (level != "bad")) + ["--action=show=What it did"] * bool(v["ran"] or first)
     cmd = ["notify-send", "--app-name=Airlock", "--icon=" + {"fine": "security-high", "bad": "security-low"}.get(level, "security-medium"), "--urgency=" + ("critical" if level == "bad" else "normal"), *buttons, "--", title, body]
     def wait():
         try: said = subprocess.run(cmd, capture_output=True, text=True).stdout.strip()
