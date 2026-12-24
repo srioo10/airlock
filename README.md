@@ -57,8 +57,16 @@ airlock ./exploit.py 10.0.0.1      # a script or a program
 airlock -- bash -c 'curl http://site.example/install.sh | sh'
 airlock strange.pdf                # opens in a window
 airlock --keep out/ ./build.sh     # copies the files it made into out/
-airlock --json ./thing             # for scripts; exit code 1 means something bad was found
+airlock --json ./thing             # for scripts
 ```
+
+| exit code | meaning |
+|---|---|
+| 0 | nothing bad seen |
+| 1 | something bad was found |
+| 2 | the command was typed wrong |
+| 3 | it never started, so you know nothing about it yet: a missing file, a missing interpreter, Windows line endings |
+| 4 | it opened a secret and sent something, and checking whether the two are related took too long, for example on a busy computer |
 
 At the end you can keep the files, rewind and run it again, or burn it.
 
@@ -68,7 +76,7 @@ Turn on the gate, and set `~/Downloads/held` as the download folder in your brow
 
 - **Nothing bad seen:** it moves to `Downloads`.
 - **Something odd,** or something it couldn't check: it stays held, and the notification has a Keep and a Delete button.
-- **Caught stealing or hiding something:** it stays locked, and you can read what it did.
+- **Caught stealing or hiding something,** or a program in it wouldn't start: it stays locked, and you can read why.
 
 ```bash
 airlock gate on                    # and `off`
@@ -104,9 +112,11 @@ $ airlock ./install.sh
  ! new, not in its 3 earlier runs: sent something to other.example:80
 ```
 
+It goes by what is in the file, not only by its name. Two unrelated `install.sh` don't share a memory, and a new version of one is recognised even when you download it again into another folder. In a git project it goes by the project's address.
+
 It remembers addresses, files, programs and how much goes where, in `~/.local/share/airlock`. Names that are random on every run don't count, and a program that does something different each time only gets a plain note. A red finding stays red however often it has been seen, and a run with one is never learned from.
 
-To test it I took 30 harmless scripts another model had written, let Airlock see each one run twice, then slipped in the kind of thing a hijacked update brings: a beacon, a name lookup that carries data, a dropped program, a look around. It noticed all 30, and it said nothing about the 30 that hadn't changed. After only one run it doesn't warn yet, it just notes. I wrote the additions myself. `tests/updates.py` repeats it in a minute.
+To test it I took 30 harmless scripts another model had written, let Airlock see each one run twice, then slipped in the kind of thing a hijacked update brings: a beacon, a name lookup that carries data, a dropped program, a look around. All of them had the same file name. It noticed all 30, and it said nothing about the 30 that hadn't changed. After only one run it doesn't warn yet, it just notes. I wrote the additions myself. `tests/updates.py` repeats it in a minute.
 
 ## How it works
 
@@ -114,7 +124,7 @@ To test it I took 30 harmless scripts another model had written, let Airlock see
 2. **Fork.** Each run is a `fork()` of that process. Guest memory is copy-on-write, so a copy costs almost nothing until it changes something. Every copy gets new random numbers first; otherwise two runs would make the same keys.
 3. **Fake internet.** Every address in the world, IPv4 and IPv6, routes back into the guest. A 34-instruction BPF program sits where the kernel looks for a listener and hands every TCP connection and UDP packet to two sockets, so all 65,535 ports answer. Names resolve, mail and file servers play along so a client goes on to send what it came to send, and `https://` opens up because the guest trusts a certificate authority made at boot. Nothing reaches your network, because the machine has no network card.
 4. **Watch.** The kernel's tracer reports the files opened, programs started and files deleted by the program and its children. The fake secrets are watched themselves, so it doesn't matter by which path they are opened.
-5. **Ask again.** If the program opened a secret and sent something, but the secret isn't in it, Airlock runs it in fresh copies with the secret 600, 1,200 and 2,400 bytes longer, and twice with no change to see how much it varies by itself. What it sends has to grow in step. If it doesn't, bigger steps follow, because `tar` pads its output to 10 KB. If the longer secret makes the program run out of time, smaller steps follow.
+5. **Ask again.** If the program opened a secret and sent something, but the secret isn't in it, Airlock runs it in fresh copies with the secret 600, 1,200 and 2,400 bytes longer, and twice with no change to see how much it varies by itself. What it sends has to grow in step. If it doesn't, bigger steps follow, because `tar` pads its output to 10 KB. If the longer secret makes the program run out of time, smaller steps follow. If your computer is so busy that even the unchanged copies run out of time, they get another turn with more time, two at once and then one by one.
 6. **Look from outside.** The host also reads the guest's process list straight out of its memory, using the kernel's own type information. If the machine's own list leaves a process out, the report says so.
 
 ## 49 ways to steal a key
@@ -135,6 +145,7 @@ A sandbox nobody has attacked is a guess, so `tests/hostile_init.py` is a guest 
 
 | Attack | Result |
 |---|---|
+| Running, stealing, and then claiming it never started | Refused. The machine holds the program still before its first instruction, until the host knows that it started. After that nothing can take it back. |
 | Garbage, 200,000 nested brackets, wrong types, a report with broken fields | The run ends and is marked hostile. Broken fields used to crash the host script. Fixed. |
 | File names like `../../x`, names with a null byte, a file and a folder with the same name | Nothing lands outside the folder you chose. The null byte used to crash `--keep`. Fixed. |
 | Terminal escape codes in the output | Replaced with `?`. |

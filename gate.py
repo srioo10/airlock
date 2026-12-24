@@ -15,7 +15,7 @@ import airlock, habits
 HELD, REPORTS = "held", habits.HOME / "reports"
 BIGGEST, DOORS, ASIDE, SECONDS, WORKERS = 400 << 20, 40, 6, 8, 8
 UNFINISHED = re.compile(r"\.(crdownload|part|partial|download|tmp|opdownload)$|^\.|^Unconfirmed ")
-WORST = ("bad", "odd", "part", "fine")
+WORST = ("bad", "shut", "odd", "part", "fine")
 MISSING = re.compile(r"No module named '([A-Za-z0-9_]+)"); DIED = re.compile(r"ModuleNotFoundError: No module named '([A-Za-z0-9_]+)[^\n]*\s*$")
 CALLED = {"cv2": "opencv-python", "yaml": "PyYAML", "bs4": "beautifulsoup4", "PIL": "Pillow", "Crypto": "pycryptodome", "Cryptodome": "pycryptodomex", "dotenv": "python-dotenv", "sklearn": "scikit-learn", "serial": "pyserial",
           "dateutil": "python-dateutil", "git": "GitPython", "jwt": "PyJWT", "nmap": "python-nmap", "usb": "pyusb", "magic": "python-magic", "OpenSSL": "pyOpenSSL", "pkg_resources": "setuptools<81", "distutils": "setuptools", "psycopg2": "psycopg2-binary", "docx": "python-docx", "telegram": "python-telegram-bot", "attr": "attrs"}
@@ -35,7 +35,8 @@ def look(machine, name, data):
     p = airlock.Prepared(machine, ["python3", "-I", "/usr/lib/airlock/look.py", f"/work/in/{name}"], {f"/work/in/{name}": data}, 60)
     try:
         d = json.loads(p.said.splitlines()[-1]); texts = lambda xs: all(isinstance(x, str) for x in xs)
-        if not (type(d["files"]) is int and isinstance(d["root"], str) and texts(d["needs"]) and all(texts(n) and len(n) == 2 for n in d["notes"]) and all(isinstance(x["name"], str) and isinstance(x["cwd"], str) and texts(x["argv"]) and type(x["main"]) is bool for x in d["doors"]) and texts(d["own"])): raise ValueError
+        if not (type(d["files"]) is int and isinstance(d["root"], str) and texts(d["needs"]) and all(texts(n) and len(n) == 2 for n in d["notes"]) and all(isinstance(x["name"], str) and isinstance(x["cwd"], str) and texts(x["argv"]) and type(x["main"]) is bool for x in d["doors"]) and texts(d["own"]) and all(type(k) is type(n) is int for k, n in d["marks"])): raise ValueError
+        d["marks"] = dict(d["marks"])
         return p, d
     except (ValueError, IndexError, KeyError, TypeError, RecursionError): p.close(); raise RuntimeError("looking inside it failed: " + airlock.clean(p.said[-300:].decode(errors="replace"), 300)) from None
 
@@ -75,6 +76,7 @@ def added(r, said):
 def judge(r, new=()):
     """(level, sentence) for one run. Locked for stealing and hiding, held for what an honest installer may also do."""
     out = [("bad", f"sent your {s} out of the machine") for s in r["stolen"]] + [("bad", f"hid a process: {p}") for p in r["hidden"]] + [("bad", f"became root inside the machine: {p}") for p in r["root"]]
+    if r["unstarted"]: return [("shut", f"never started, so nobody has seen what it does: {r['unstarted']}")]      # not "part": the other programs in a download can make up for that, not for this
     if not r["finished"]: out.append(("bad", "broke the machine before it could report"))
     said = {t for _, t in out}
     for level, t in [*airlock.findings(r), *new]:
@@ -103,7 +105,7 @@ def check(name, data, machine, learn=True):
         if have: box = add_packages(box, have); boxes.append(box)
         def run(door):
             def go(argv, seconds): out = []; r = airlock.inspect(box, argv, {}, seconds, out.append, cwd=door["cwd"], env={"PYTHONPATH": f"{d['root']}:{d['root']}/src"}); return r, b"".join(out).decode(errors="replace")
-            r, said = go(door["argv"], 5 if door["argv"][0] == "mupdf" else SECONDS); more = harder(door, r["code"], said); return r, said, go(more, SECONDS)[0] if more else None
+            r, said = go(door["argv"], 5 if door["argv"][0] == "mupdf" else SECONDS); more = None if r["unstarted"] else harder(door, r["code"], said); return r, said, go(more, SECONDS)[0] if more else None
         main = [x for x in d["doors"] if x["main"]]; doors, ran = [*main[:DOORS], *[x for x in d["doors"] if not x["main"]][:ASIDE]], {}
         with ThreadPoolExecutor(WORKERS) as ex:
             todo = doors
@@ -114,15 +116,15 @@ def check(name, data, machine, learn=True):
                 tried |= lost; more = fetch([CALLED.get(m, m) for m in sorted(lost)][:20])
                 if not more: break
                 box = add_packages(box, more); boxes.append(box); todo = [door for door, _, text, _ in ran.values() if set(MISSING.findall(text)) & lost]
-        report, short = [], {}
+        report, short, of = [], {}, habits.origin(data, seen=d["marks"])
         for title, (door, r, text, second) in ran.items():
-            usual = habits.Habits("gate", habits.mask(name), title); found = judge(r, usual.new(r)); first = {t for _, t in found}
+            usual = habits.Habits("gate", habits.program(name), title, of=of); found = judge(r, usual.new(r)); first = {t for _, t in found}
             if second: found += [(level, f"{t} (once it was pushed past what stopped it)") for level, t in judge(second) if level != "part" and t not in first and not t.startswith(("deleted", "broke the machine", "left running"))]
-            if learn and r["finished"] and not any(level == "bad" for level, _ in airlock.findings(r)): usual.learn(r)
+            if learn and not airlock.verdict(r): usual.learn(r)
             if r["code"] and (gone := DIED.search(text)): found.append(("part", f"needs {gone[1]}, which I couldn't get"))
             if part := [t for level, t in found if level == "part"]: found = [f for f in found if f[0] != "part"]; short[title] = part[0]
             why += [(level, t if len(ran) == 1 else f"{title}: {t}") for level, t in found]
-            report.append({"name": title, "did": [t for _, t in airlock.findings(r) if "/__pycache__/" not in t], "said": text[-1500:], "code": r["code"], "timed_out": r["timed_out"]})
+            report.append({"name": title, "did": [t for _, t in airlock.findings(r) if "/__pycache__/" not in t], "said": text[-1500:], "code": r["code"], "timed_out": r["timed_out"], "started": not r["unstarted"]})
         whole = [x["name"] for x in main[:DOORS] if x["name"] not in short]          # one helper that lacks something is worth a line, not a stop
         if short and not whole: why += [("part", t if len(ran) == 1 else f"{title}: {t}") for title, t in short.items()]
         else: extra += [f"{title}: {t}" for title, t in short.items()]
@@ -140,16 +142,17 @@ def summary(v):
     """One line on what was checked."""
     if not v["ran"]: return "Nothing in it can run." if v["level"] == "fine" else ""
     if all(x["name"].lower().endswith(".pdf") for x in v["ran"]): return "Opened it in the machine, nothing bad seen."
-    n, every = len(v["ran"]) - v["short"], len(v["ran"]) + v["more"]; return (f"Ran {n} of the {every} programs in it" if n < every else f"Ran {plural(n, 'program')} from it") + (", nothing bad seen." if v["level"] == "fine" else ".")
+    n, every = sum(x.get("started", True) for x in v["ran"]) - v["short"], len(v["ran"]) + v["more"]
+    return "Nothing in it could be started." if v["level"] == "shut" and n < 1 else (f"Ran {n} of the {every} programs in it" if n < every else f"Ran {plural(n, 'program')} from it") + (", nothing bad seen." if v["level"] == "fine" else ".")
 
 
 def words(v):
     """The whole report as text. Everything in it that came from the guest is cleaned."""
-    c = airlock.clean; title = {"bad": "CAUGHT", "odd": "ODD", "part": "NOT FULLY CHECKED", "fine": "NOTHING BAD SEEN"}[v["level"]]
-    out = [f"{c(v['name'])}: {title}", summary(v)] + [f" {'!!' if level == 'bad' else ' !' if level == 'odd' else ' ?'} {c(t, 400)}" for level, t in v["why"]] + [f"    {c(t, 300)}" for t in v["extra"]]
+    c = airlock.clean; title = {"bad": "CAUGHT", "shut": "COULDN'T START", "odd": "ODD", "part": "NOT FULLY CHECKED", "fine": "NOTHING BAD SEEN"}[v["level"]]
+    out = [f"{c(v['name'])}: {title}", summary(v)] + [f" {'!!' if level == 'bad' else ' !' if level in ('shut', 'odd') else ' ?'} {c(t, 400)}" for level, t in v["why"]] + [f"    {c(t, 300)}" for t in v["extra"]]
     if v["packages"]: out.append("    got these packages for it, inside the machine only: " + c(", ".join(v["packages"]), 400))
     for x in v["ran"]:
-        out += ["", f"--- {c(x['name'])} (" + ("still going when time was up" if x["timed_out"] else f"exit code {x['code']}") + ")"] + [f"    {c(t, 300)}" for t in x["did"][:40]]
+        out += ["", f"--- {c(x['name'])} (" + ("never started" if not x.get("started", True) else "still going when time was up" if x["timed_out"] else f"exit code {x['code']}") + ")"] + [f"    {c(t, 300)}" for t in x["did"][:40]]
         out += ["  it said:"] + [f"    {c(line, 300)}" for line in x["said"].strip().splitlines()[-15:]] if x["said"].strip() else []
     return "\n".join(x for x in out if x is not None) + "\n"
 
@@ -202,7 +205,7 @@ class Gate:
         """Move it to Downloads, without ever replacing what's there."""
         p, v = self.held / name, self.known(name)
         if not v: raise SystemExit(f"{name} hasn't been checked yet")
-        if v["level"] == "bad" and not anyway: raise SystemExit(f"{name} was caught doing something bad. If you're sure: airlock gate keep --anyway {name!r}")
+        if v["level"] in ("bad", "shut") and not anyway: raise SystemExit(f"{name} {'was caught doing something bad' if v['level'] == 'bad' else 'could not be started, so nobody has seen what it does'}. If you're sure: airlock gate keep --anyway {name!r}")
         stem, dot, ext = name.partition("."); n = 0
         while True:
             to = self.to / (name if not n else f"{stem} ({n}){dot}{ext}"); n += 1
@@ -235,10 +238,10 @@ class Gate:
 def notify(gate, v, where):
     """A notification, with buttons for what's held. It waits for your click on its own thread."""
     c = lambda t, n=160: html.escape(airlock.clean(t, n)); name = c(v["name"], 80); level = v["level"]
-    title = {"fine": f"{name} is in Downloads", "odd": f"{name} is held", "part": f"{name} is held", "bad": f"{name} is locked"}[level]
-    lead = {"fine": "", "odd": "Something about it is odd:\n", "part": "I couldn't check all of it:\n", "bad": "Caught in the test machine:\n"}[level]
+    title = {"fine": f"{name} is in Downloads", "odd": f"{name} is held", "part": f"{name} is held", "shut": f"{name} is locked", "bad": f"{name} is locked"}[level]
+    lead = {"fine": "", "odd": "Something about it is odd:\n", "part": "I couldn't check all of it:\n", "shut": "It wouldn't start in the test machine:\n", "bad": "Caught in the test machine:\n"}[level]
     first = [t for l, t in v["why"] if l == level][:3]; body = lead + "\n".join(c(t) for t in first) if first else c(summary(v))
-    buttons = ([] if level == "fine" else ["--action=drop=Delete"] + ["--action=keep=Keep"] * (level != "bad")) + ["--action=show=What it did"] * bool(v["ran"] or first)
+    buttons = ([] if level == "fine" else ["--action=drop=Delete"] + ["--action=keep=Keep"] * (level not in ("bad", "shut"))) + ["--action=show=What it did"] * bool(v["ran"] or first)
     cmd = ["notify-send", "--app-name=Airlock", "--icon=" + {"fine": "security-high", "bad": "security-low"}.get(level, "security-medium"), "--urgency=" + ("critical" if level == "bad" else "normal"), *buttons, "--", title, body]
     def wait():
         try: said = subprocess.run(cmd, capture_output=True, text=True).stdout.strip()

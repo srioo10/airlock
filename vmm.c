@@ -540,7 +540,7 @@ int main(int argc, char **argv) {
     if (!slash) die("the socket needs a full path");
     *slash = 0;
     lock_down(dir);
-    alarm(timeout_s);
+    alarm(120);                                         // for booting. -t is for a copy that runs
 
     for (;;) {
         uart_fill(&m.com[1]);

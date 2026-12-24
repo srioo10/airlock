@@ -5,7 +5,7 @@ all: build/vmm build/root.img
 
 build/vmm: vmm.c | build
 	$(CC) $(CFLAGS) -o $@ $<
-build/root.img: guest/init.py guest/internet.py guest/look.py guest/push.py guest/push.sh mkroot.sh | build
+build/root.img: guest/init.py guest/internet.py guest/look.py guest/push.py guest/push.sh habits.py mkroot.sh | build
 	./mkroot.sh $@
 build:
 	mkdir -p build

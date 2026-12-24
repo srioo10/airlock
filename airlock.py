@@ -25,10 +25,11 @@ class Machine:
     and it switches itself off after half an hour without use."""
 
     def __init__(self, ram_mb=3072, timeout=3600, warm=False, image=IMAGE):
-        self.proc = None
+        self.proc, self.warm = None, warm
         if not warm:
             self.dir = tempfile.mkdtemp(prefix="airlock-"); self.sock = f"{self.dir}/0"
-            return self._boot(ram_mb, timeout, image)
+            try: return self._boot(ram_mb, timeout, image)
+            except BaseException: self.close(); raise
         stamp = hashlib.sha256(repr([(str(p), os.stat(p).st_mtime_ns) for p in (VMM, image, KERNEL)] + [ram_mb]).encode()).hexdigest()[:12]
         self.dir = f"{os.environ.get('XDG_RUNTIME_DIR') or tempfile.gettempdir()}/airlock-{os.getuid()}-{stamp}"
         os.makedirs(self.dir, 0o700, exist_ok=True)
@@ -45,7 +46,7 @@ class Machine:
 
     def _boot(self, ram_mb, timeout, image, extra=()):
         Path(self.sock).unlink(missing_ok=True)
-        if not VMM.exists() or not Path(image).exists(): sys.exit("airlock: run `make` first")
+        if not VMM.exists() or not Path(image).exists(): raise RuntimeError("run `make` first")
         with open(f"{self.dir}/console", "w+b") as log:
             self.proc = subprocess.Popen([str(VMM), "-k", KERNEL, "-i", str(image), "-s", self.sock, "-m", str(ram_mb), "-t", str(timeout), *extra],
                                          stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
@@ -58,7 +59,8 @@ class Machine:
     def world(self): return World(self.sock, self.dir)
 
     def close(self):
-        if self.proc: self.proc.kill(); self.proc.wait(); shutil.rmtree(self.dir, ignore_errors=True)
+        if self.proc: self.proc.kill(); self.proc.wait()
+        if self.proc or not self.warm: shutil.rmtree(self.dir, ignore_errors=True)
 
     def __enter__(self): return self
     def __exit__(self, *_): self.close()
@@ -261,7 +263,7 @@ class Session:
     def start(self):
         self.tokens, baited = bait(self.longer, self.extra); self.homes = {name: path for name, t in self.tokens.items() for path, text in baited.items() if t in text}      # secret -> the file it's in
         self.r = {"sent": [], "names": [], "events": [], "opened": [], "told": 0, "changed": {}, "deleted": [], "still_running": [], "hidden": [], "root": [],
-                  "proof": {}, "code": None, "timed_out": False, "finished": False}
+                  "proof": {}, "unsure": [], "started": False, "unstarted": None, "code": None, "timed_out": False, "finished": False}
         self.world = self.machine.world()
         self.world.order(self.argv, {**baited, **self.files}, timeout=self.timeout, quiet=bool(self.longer), cwd=self.cwd, env=self.env)
 
@@ -277,6 +279,10 @@ class Session:
         """Take one message from the guest. Returns True when the run is over."""
         kind, r = m.get("type"), self.r
         if kind == "ready" and type(m.get("init_task")) is int: self.init_task = m["init_task"] & (1 << 64) - 1
+        elif kind == "started": r["started"] = True
+        elif kind == "unstarted":                     # the launcher says "started" before the program gets its first turn, so after that this is a lie
+            if r["started"]: raise ValueError("it did start")
+            r["unstarted"] = clean(m["why"]); return True
         elif kind == "out": self.on_output(base64.b64decode(m["data"]))
         elif kind == "dns": r["names"].append(str(m["name"]))
         elif kind == "sent":
@@ -301,30 +307,52 @@ class Session:
         stop = threading.Timer(self.timeout + 10, end); stop.daemon = True; stop.start(); t = time.monotonic()
         try: r = self._run()
         finally: stop.cancel()
-        if not self.longer: self.prove(r, min(self.timeout, int(time.monotonic() - t) + 7))
+        if not self.longer: self.prove(r, time.monotonic() - t)
         return r
 
-    def prove(self, r, timeout):
+    def prove(self, r, took):
         """Did a secret leave in a shape we can't read, like real encryption? Start the program again in fresh copies of the machine, with the secret it
         opened made longer. If it then sends more, in step with the secret, that's what it is sending. Two copies with no change show how much it varies by itself.
         tar and some ciphers round up to big blocks, so if small steps show nothing it tries big ones.
-        A program that sends a letter at a time can run out of time on the longer secret, and then it tries tiny ones."""
+        A program that sends a letter at a time can run out of time on the longer secret, and then it tries tiny ones.
+        On a busy computer copies run out of time for no fault of their own. Those get another turn, fewer at once and with more time, and if that doesn't help either, the report says so."""
         suspects = [name for name, path in self.homes.items() if name not in r["stolen"] and path in r["opened"]]
         if not suspects or not r["finished"] or not r["told"]: return
-        def again(name, extra):
-            with Session(self.machine, self.argv, self.files, timeout, longer=name, extra=extra, cwd=self.cwd, env=self.env) as s: x = s.run(); return x["told"] if x["finished"] and x["timed_out"] == r["timed_out"] else None
         if sys.stderr.isatty(): print("airlock: it opened a secret and sent something, checking if they're related...", file=sys.stderr)
-        with ThreadPoolExecutor(6) as ex:
-            same = [ex.submit(again, "none", 0) for _ in "ab"]
-            step = 600
-            while step:
-                grown = {name: [ex.submit(again, name, n * step) for n in (1, 2, 4)] for name in suspects if name not in r["stolen"]}
-                usual, slow = [r["told"], *(f.result() for f in same)], False
-                for name, runs in grown.items():
-                    runs = [f.result() for f in runs]; slow |= None in runs
-                    if (more := in_step(usual, runs, step)): r["stolen"].append(name); r["proof"][name] = [4 * step, more]
-                if step != 600 or None in usual or set(suspects) <= set(r["stolen"]): break
-                step = 60 if slow else 60000 if timeout < 12 or len(suspects) < 3 else 0      # the last: a slow program doesn't get to waste minutes
+        over, base, same = r["timed_out"], [r["told"]], [("none", 0), ("none", 1)]; first = self.timeout if over else took + 7
+        got, pace, end = {}, [took], time.monotonic() + 60 + 3 * took          # got: (secret, how much longer) -> what the copy sent, and whether it was stopped
+        def again(key, seconds):
+            t = time.monotonic()
+            try:
+                with Session(self.machine, self.argv, self.files, seconds, longer=key[0], extra=key[1], cwd=self.cwd, env=self.env) as s: x = s.run()
+            except (OSError, RuntimeError): return
+            if x["finished"]: got[key] = x["told"], x["timed_out"]; pace.append(time.monotonic() - t)
+        told = lambda key: got[key][0] if key in got and got[key][1] == over else None
+        keys = lambda name, step: [(name, n * step) for n in (1, 2, 4)]
+        def ask(want, seconds, at_once=6):
+            with ThreadPoolExecutor(at_once) as ex: list(ex.map(lambda key: again(key, seconds), [key for key in want if told(key) is None]))
+            return [key for key in want if told(key) is None]
+        def insist(want):
+            """Two at once, then one by one, with twice the time each turn and never less than the slowest copy so far needed."""
+            seconds, at_once = first, 2
+            for _ in range(4):
+                want = [key for key in want if told(key) is None]
+                if not want or time.monotonic() > end: return
+                if sys.stderr.isatty(): print("airlock: this computer is busy, giving it more time...", file=sys.stderr)
+                seconds = self.timeout if over else min(2 * max(seconds, *pace), max(first, end - time.monotonic())); ask(want, seconds, at_once); at_once = 1
+        def settle(step, patient):
+            """Compare every secret that is still open. Returns the ones that couldn't be compared."""
+            nonlocal over
+            want = [key for name in suspects if name not in r["stolen"] for key in keys(name, step)]; ask(same + want, first)
+            if over and all(key in got and not got[key][1] for key in same): over = False; base.clear(); same.append(("none", 2)); ask(same, first)      # it does end by itself: it was the first run that was too slow
+            insist(same + want if patient else same)
+            for name in dict.fromkeys(name for name, _ in want):
+                if (more := in_step(base + [told(key) for key in same], [told(key) for key in keys(name, step)], step)): r["stolen"].append(name); r["proof"][name] = [4 * step, more]
+            return {name for name, n in same + want if told((name, n)) is None and name not in r["stolen"]}
+        left = lambda: set(suspects) - set(r["stolen"]); open_ = settle(600, False)
+        if open_ and "none" not in open_ and left(): settle(60, False); open_ = left() and settle(600, True)      # tiny steps first, because they're quick
+        if left() and not open_ and (first < 12 or len(suspects) < 3): open_ = settle(60000, True)      # not for a slow program with many: it doesn't get to waste minutes
+        if open_: r["unsure"] = [name for name in suspects if name in left() and (name in open_ or "none" in open_)]
 
     def _run(self):
         world = None
@@ -379,8 +407,15 @@ def findings(r):
     out += [("note", f"ran {clean(p)}") for k, p in r["events"] if k == "exec"][:15]
     if r.get("code") == 127: out.append(("warn", "stopped at a program this machine doesn't have, so you haven't seen everything it does"))
     if "outside_error" in r: out.append(("bad", "no view from outside the machine, so a hidden process would not show"))
-    if not r["finished"]: out.insert(0, ("bad", "the machine stopped before it could report; treat this as hostile"))
+    out += [("warn", f"may have sent your {s} in a shape I can't read, and checking that took too long. Run it again when your computer is less busy, and don't trust it if this line comes back") for s in r.get("unsure", [])]
+    if r.get("unstarted"): out.append(("warn", f"it never started, so this says nothing about what it does: {r['unstarted']}"))
+    elif not r["finished"]: out.insert(0, ("bad", "the machine stopped before it could report; treat this as hostile"))
     return sorted(out, key=lambda f: ("bad", "warn", "note").index(f[0]))
+
+
+def verdict(r):
+    """The exit code: 1 something bad, 3 it never started, 4 a check didn't finish, 0 none of these. 2 is for a command typed wrong."""
+    return 1 if any(level == "bad" for level, _ in findings(r)) else 3 if r.get("unstarted") else 4 if r.get("unsure") else 0
 
 
 def keep(r, where):
@@ -400,6 +435,7 @@ def keep(r, where):
 def command(target, args):
     """Turn what the user typed into (argv, files, wants a window)."""
     p = Path(target)
+    if not p.is_file() and ("/" in target or re.search(r"\.[A-Za-z]\w*$", target) and not shutil.which(target)): raise LookupError(f"{target} isn't a file I can read" if p.exists() else f"there's no file called {target}")
     if not p.is_file(): return [target, *args], {}, target in ("xterm", "mupdf")
     name = f"/work/{p.name}"
     files = {name: p.read_bytes()}
@@ -407,7 +443,7 @@ def command(target, args):
     if head.startswith(b"%PDF") or p.suffix.lower() in (".pdf", ".epub", ".xps", ".cbz", ".png", ".jpg", ".jpeg"): return ["mupdf", name, *args], files, True
     if head.startswith((b"#!", b"\x7fELF")): return [name, *args], files, False
     runner = {".py": ["python3"], ".sh": ["bash"]}.get(p.suffix)
-    if not runner: sys.exit(f"airlock: don't know how to open {p.name}; give a command instead, e.g. airlock.py --with {p.name} cat {p.name}")
+    if not runner: raise LookupError(f"don't know how to open {p.name}; give a command instead, e.g. airlock.py --with {p.name} cat {p.name}")
     return [*runner, name, *args], files, False
 
 
@@ -420,22 +456,23 @@ def show(r, new=()):
     print("\n--- what it did ---")
     for level, text in sorted([*new, *findings(r)], key=lambda f: ("bad", "warn", "note").index(f[0])) or [("note", "nothing outside its own memory")]: print(mark[level], clean(text, 400))
     if "outside_error" in r: print(f"   (no outside view: {clean(r['outside_error'])})")
-    print(f"\nexit code {r['code']}{' (stopped: out of time)' if r['timed_out'] else ''}")
+    if not r["unstarted"]: print(f"\nexit code {r['code']}{' (stopped: out of time)' if r['timed_out'] else ''}")
 
 
 def open_up(m, target, a):
     """A folder or an archive. With a command, run that in it. Without one, try everything in it that can be started."""
     import gate
     p = Path(target); data = gate.packed(p) if p.is_dir() else p.read_bytes(); name = p.resolve().name + ".tar" * p.is_dir()
-    if a.args: box, d = gate.look(m, name, data); return box, d["root"]
-    v = gate.check(name, data, m); print(json.dumps(v, indent=1) if a.json else gate.words(v)); sys.exit(v["level"] == "bad")
+    if a.args: box, d = gate.look(m, name, data); return box, d["root"], habits.origin(path=p, seen=d["marks"])
+    v = gate.check(name, data, m); print(json.dumps(v, indent=1) if a.json else gate.words(v)); m.close(); sys.exit({"bad": 1, "shut": 3}.get(v["level"], 0))
 
 
 def main():
     if sys.argv[1:2] == ["gate"]:
         import gate
         return gate.main(sys.argv[2:])
-    ap = argparse.ArgumentParser(prog="airlock", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(prog="airlock", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 epilog="exit codes: 0 nothing bad seen, 1 something bad, 2 a wrong option, 3 it never started, 4 a check could not be finished")
     ap.add_argument("--window", action="store_true", help="show the program's window (automatic for PDFs and images)")
     ap.add_argument("--keep", metavar="DIR", help="copy files it created or changed here, then burn")
     ap.add_argument("--with", dest="extra", action="append", default=[], metavar="FILE", help="also place FILE in /work")
@@ -444,11 +481,17 @@ def main():
     ap.add_argument("--cold", action="store_true", help="boot a machine just for this run")
     ap.add_argument("target"); ap.add_argument("args", nargs=argparse.REMAINDER)
     a = ap.parse_args()
-    box, cwd, base = contextlib.nullcontext(), None, Machine(warm=not a.cold)
-    if Path(a.target).is_dir() or Path(a.target).is_file() and ARCHIVE.search(a.target.lower()): box, cwd = open_up(base, a.target, a); argv, files, window = a.args, {}, False
-    else: argv, files, window = command(a.target, a.args)
+    box, cwd, pack = contextlib.nullcontext(), None, Path(a.target).is_dir() or Path(a.target).is_file() and ARCHIVE.search(a.target.lower())
+    try:
+        argv, files, window = (a.args, {}, False) if pack else command(a.target, a.args)
+        files.update({f"/work/{Path(f).name}": Path(f).read_bytes() for f in a.extra}); base = Machine(warm=not a.cold)
+    except (OSError, LookupError, RuntimeError) as e:                      # nothing ran, so nothing was hostile
+        why = f"can't read {e.filename}: {e.strerror}" if isinstance(e, OSError) and e.filename else str(e); print(f"airlock: {why}", file=sys.stderr)
+        if a.json: print(json.dumps({"finished": False, "unstarted": why}))
+        return 3
+    if pack: box, cwd, of = open_up(base, a.target, a)
+    else: of = habits.origin(files[f"/work/{Path(a.target).name}"], a.target) if Path(a.target).is_file() else None          # a bare command is known by its words
     window |= a.window
-    files.update({f"/work/{Path(f).name}": Path(f).read_bytes() for f in a.extra})
     stream = sys.stderr if a.json else sys.stdout
     on_output = lambda b: (stream.write(printable(b)), stream.flush())
     with base, box, Session(box if cwd else base, argv, files, a.timeout or (3600 if window else 20), on_output, cwd=cwd) as s:
@@ -457,8 +500,8 @@ def main():
                 import window as w
                 r = w.run(s, Path(a.target).name)
             else: r = s.run()
-            usual = habits.Habits(habits.mask(Path(a.target).name), *a.args); new = usual.new(r)
-            if r["finished"] and not any(level == "bad" for level, _ in findings(r)): usual.learn(r)
+            usual = habits.Habits(habits.program(Path(a.target).name), *a.args, of=of); new = usual.new(r)
+            if not verdict(r): usual.learn(r)
             if a.json:
                 print(json.dumps({**r, "new": [t for _, t in new], "sent": [{**x, "data": base64.b64encode(x["data"]).decode()} for x in r["sent"]]}, indent=1)); break
             show(r, new)
@@ -468,7 +511,7 @@ def main():
             if choice == "k": where = f"{Path(a.target).name}-kept"
             if where: print(f"kept {keep(r, where)} files in {where}")
             print("burned."); break
-    return 1 if any(level == "bad" for level, _ in findings(r)) else 0
+    return verdict(r)
 
 
 if __name__ == "__main__": sys.exit(main())

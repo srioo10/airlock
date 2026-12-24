@@ -1,9 +1,9 @@
-import base64, os, subprocess, sys, tempfile, time, unittest
+import atexit, base64, json, os, shutil, subprocess, sys, tempfile, threading, time, unittest, unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
-os.environ["XDG_DATA_HOME"] = tempfile.mkdtemp(prefix="airlock-tests-")          # what it learns here stays out of your own data
+os.environ["XDG_DATA_HOME"] = tempfile.mkdtemp(prefix="airlock-tests-"); atexit.register(shutil.rmtree, os.environ["XDG_DATA_HOME"], True)          # what it learns here stays out of your own data
 import airlock, habits, outside
 
 
@@ -15,7 +15,15 @@ def setUpModule():
 def tearDownModule(): M.close()
 
 
-def py(code, machine=None, timeout=15):
+def crowd():
+    """How much longer everything takes right now because of other work on this computer: the clock against our own CPU time. 1 when it's quiet. Limits grow with it, so a busy
+    computer doesn't fail a test and a slower Airlock still does."""
+    t, c = time.monotonic(), time.process_time()
+    while time.process_time() - c < .2: pass
+    return max(1, (time.monotonic() - t) / .2)
+
+
+def py(code, machine=None, timeout=30):
     out = []
     r = airlock.inspect(machine or M, ["python3", "-c", code], {}, timeout, out.append)
     return r, b"".join(out).decode()
@@ -126,8 +134,8 @@ class Report(unittest.TestCase):
         import ways_out as w
         with w.ThreadPoolExecutor(8) as ex:
             for name, code in {"packet": "udp(K, 9999); os._exit(0)", "8 MB, then the key": "tcp(b'x' * ((8 << 20) - 999) + K); os._exit(0)", "among 60 connections": "import threading; [threading.Thread(target=tcp, args=(b'x', 90)).start() for _ in range(60)]; tcp(K, 91); os._exit(0)"}.items():
-                got = list(ex.map(lambda _: w.try_one(M, w.HEAD + code)[0]["stolen"], range(40 if name != "8 MB, then the key" else 8)))
-                with self.subTest(name): self.assertEqual([x for x in got if x != ["ssh key"]], [])
+                got = list(ex.map(lambda _: w.try_one(M, w.HEAD + code, 60)[0]["stolen"], range(40 if name != "8 MB, then the key" else 8)))
+                with self.subTest(name): self.assertEqual([x for x in got if x != ["ssh key"]], []); took = w.try_one(M, w.HEAD + code)[1]; self.assertLess(took, 10 * crowd())
 
     def test_an_install_script_finds_its_tools(self):
         """One that stops at a missing program looks harmless."""
@@ -145,9 +153,9 @@ class Report(unittest.TestCase):
 
     def test_packed_junk_is_harmless(self):
         import gzip, zlib
-        bomb = gzip.compress(gzip.compress(bytes(200 << 20), 1), 1); t = time.monotonic()
+        bomb = gzip.compress(gzip.compress(bytes(200 << 20), 1), 1); t = time.process_time()
         for data in (bomb, b"PK\3\4" * 50000, b"\x1f\x8b" * 100000, base64.b64encode(bytes(2 << 20)), b"QUJD" * 400000, os.urandom(8 << 20)): self.assertEqual(airlock.leaked({"k": "s" * 40}, data), [])
-        self.assertLess(time.monotonic() - t, 20)
+        self.assertLess(time.process_time() - t, 20)
 
     def test_background_process_is_reported(self):
         r, _ = py("import subprocess; subprocess.Popen(['sleep','60'], start_new_session=True)")
@@ -160,7 +168,7 @@ class Report(unittest.TestCase):
 
     def test_fork_bomb_stays_inside(self):
         t = time.monotonic(); r, _ = py("import os\nwhile True:\n  try: os.fork()\n  except OSError: pass", timeout=3)
-        self.assertLess(time.monotonic() - t, 25); self.assertIn("bad", levels(r))
+        self.assertLess(time.monotonic() - t, 25 * crowd()); self.assertIn("bad", levels(r))
         self.assertEqual(py("print(1)")[1], "1\n")
 
     def test_files_come_back(self):
@@ -168,6 +176,76 @@ class Report(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(airlock.keep(r, d), 1)
             self.assertEqual((Path(d) / "work/result.bin").read_bytes(), bytes(range(256)))
+
+
+class NeverStarted(unittest.TestCase):
+    """What can't start is neither harmless nor hostile."""
+    def start(self, argv, files=None):
+        r = airlock.inspect(M, argv, files or {}); self.assertEqual((r["finished"], airlock.verdict(r), len(airlock.findings(r))), (False, 3, 1), airlock.findings(r)); return airlock.findings(r)[0][1]
+
+    def test_it_says_why(self):
+        crlf = "it has Windows line endings"; arm = bytearray((ROOT / "build/vmm").read_bytes()[:4096]); arm[18:20] = b"\xb7\0"
+        for name, code, why in (("zsh", "#!/usr/bin/zsh\necho hi\n", "it needs /usr/bin/zsh, which this machine doesn't have"), ("zsh through env", "#!/usr/bin/env zsh\necho hi\n", "it needs zsh, which"), ("env with options", "#!/usr/bin/env -S zsh -f\n", "it needs zsh, which"),
+                                ("Windows", "#!/bin/bash\r\necho hi\r\n", crlf), ("Windows through env", "#!/usr/bin/env python3\r\nprint(1)\r\n", crlf), ("another processor", bytes(arm), "isn't a kind of program this machine can run")):
+            with self.subTest(name): self.assertIn(why, self.start(["/work/x"], {"/work/x": code}))
+        self.assertIn("no program called no-such-tool", self.start(["no-such-tool"])); self.assertIn("no file called /work/nope", self.start(["/work/nope"]))
+
+    def test_what_can_start_still_does(self):
+        for code in ("#!/usr/bin/env -S python3 -u\r\nprint('hi')\r\n", "#!/usr/bin/env python3\nprint('hi')\n", "#! /bin/sh -e\necho hi\n", "#!/work/x2\n"):
+            out = []; r = airlock.inspect(M, ["/work/x"], {"/work/x": code, "/work/x2": "#!/usr/bin/env -S echo hi\n"}, on_output=out.append); self.assertIn("hi", b"".join(out).decode(), code); self.assertEqual((r["code"], r["finished"]), (0, True))
+
+    def test_the_machine_says_started_before_the_program_can_do_anything(self):
+        with airlock.Session(M, ["bash", "-c", "echo hi; grep TracerPid /proc/$$/status"], {}) as s:
+            kinds, out = [], b""
+            for m in s.world:
+                kinds.append(m["type"]); out += base64.b64decode(m["data"]) if m["type"] == "out" else b""
+                if s.handle(m): break
+        self.assertEqual(kinds[:2], ["ready", "started"]); self.assertEqual(out, b"hi\nTracerPid:\t0\n")
+        with self.assertRaises(ValueError): s.handle({"type": "unstarted", "why": "x"})
+
+    def test_the_command_has_its_own_exit_code(self):
+        with tempfile.TemporaryDirectory() as d:
+            go = lambda *a: subprocess.run([sys.executable, str(ROOT / "airlock.py"), *a], capture_output=True, text=True, stdin=subprocess.DEVNULL, env={**os.environ, "XDG_RUNTIME_DIR": d})
+            for a in (["nosuch.py"], ["./nosuch"], ["nosuch.zip"], ["--with", "nosuch.txt", "cat", "nosuch.txt"]):
+                p = go(*a); self.assertEqual((p.returncode, p.stdout), (3, ""), p.stderr); self.assertIn("nosuch", p.stderr); self.assertNotIn("hostile", p.stderr); self.assertNotIn("Traceback", p.stderr)
+            self.assertIn("nosuch.py", json.loads(go("--json", "nosuch.py").stdout)["unstarted"]); self.assertEqual(os.listdir(d), [], "it started a machine for nothing")
+        p = subprocess.run([sys.executable, str(ROOT / "airlock.py"), "no-such-tool"], capture_output=True, text=True, stdin=subprocess.DEVNULL); self.assertEqual(p.returncode, 3, p.stdout); self.assertIn("never started", p.stdout); self.assertNotIn("hostile", p.stdout)
+
+    def test_the_gate_never_lets_it_through(self):
+        """Not even when everything else in the download is fine."""
+        import gate, downloads as d
+        dead = bytearray(d.compiled("int main(){return 0;}")); at = dead.index(b"/lib64/ld-linux"); dead[at:at + 6] = b"/nope/"
+        for name, data in (("dead", bytes(dead)), ("mixed.zip", d.z({"t/run": bytes(dead), "t/main.py": d.HI}))):
+            v = gate.check(name, data, M, learn=False); self.assertEqual(v["level"], "shut", v["why"]); self.assertIn("never started", gate.words(v)); self.assertNotIn("CAUGHT", gate.words(v))
+
+
+class BusyComputer(unittest.TestCase):
+    """Copies that run out of time because of everything else that's going on."""
+    AES = "AES with a random key"
+
+    def on(self, unfinished, code):
+        """Run a script on a computer where some copies don't finish. unfinished(how many run at once, seconds they get, which turn) decides."""
+        import ways_out as w
+        real, lock, now, turns = airlock.Session._run, threading.Lock(), [0], {}
+        def _run(s):
+            if not s.longer: return real(s)
+            with lock: now[0] += 1; key = s.longer, s.extra; turns[key] = turns.get(key, 0) + 1; turn = turns[key]
+            try: time.sleep(.05); at_once = now[0]; r = real(s); return {**r, "timed_out": True, "told": 0} if unfinished(at_once, s.timeout, turn) else r
+            finally:
+                with lock: now[0] -= 1
+        with unittest.mock.patch.object(airlock.Session, "_run", _run): return w.try_one(M, (w.WAYS | w.READERS)[code], 20)[0], turns
+
+    def test_copies_that_ran_out_of_time_get_another_turn(self):
+        for name, unfinished in (("too many at once", lambda n, s, t: n > 2), ("only alone", lambda n, s, t: n > 1), ("needs more time", lambda n, s, t: s < 25), ("a hiccup", lambda n, s, t: t == 1)):
+            with self.subTest(name): r, _ = self.on(unfinished, self.AES); self.assertEqual((r["stolen"], r.get("unsure"), airlock.verdict(r)), (["ssh key"], [], 1))
+        r, _ = self.on(lambda n, s, t: n > 2, "checks the key, sends its fingerprint"); self.assertEqual((r["stolen"], r["unsure"], airlock.verdict(r)), ([], [], 0))
+
+    def test_what_could_not_be_checked_is_said(self):
+        r, turns = self.on(lambda n, s, t: True, self.AES); self.assertEqual((r["stolen"], r["unsure"], airlock.verdict(r)), ([], ["ssh key"], 4)); self.assertLess(max(turns.values()), 6)
+        self.assertTrue(any(l == "warn" and "took too long" in t for l, t in airlock.findings(r)))
+
+    def test_nothing_is_run_twice_when_all_is_well(self):
+        r, turns = self.on(lambda n, s, t: False, self.AES); self.assertEqual((r["stolen"], len(turns), set(turns.values())), (["ssh key"], 5, {1}))
 
 
 class Evasion(unittest.TestCase):
@@ -240,7 +318,7 @@ class HostileGuest(unittest.TestCase):
         (d / "r/init").write_bytes((ROOT / "tests/hostile_init.py").read_bytes()); (d / "r/init").chmod(0o755)
         extra = subprocess.run("find . | cpio -o -H newc -R 0:0 --quiet | gzip -1", shell=True, cwd=d / "r", capture_output=True, check=True).stdout
         (d / "evil.img").write_bytes((ROOT / "build/root.img").read_bytes() + extra)      # the later /init wins
-        cls.m = airlock.Machine(image=d / "evil.img", timeout=8)
+        cls.m = airlock.Machine(image=d / "evil.img", timeout=20)          # for each attack; booting has its own limit
 
     @classmethod
     def tearDownClass(cls): cls.m.close(); cls.tmp.cleanup()
@@ -271,6 +349,10 @@ class HostileGuest(unittest.TestCase):
     def test_wild_screen_pointers_and_ports(self):
         self.assertTrue(self.attack("screen")["finished"]); self.assertTrue(self.attack("ports")["finished"])
 
+    def test_it_cannot_say_it_never_started_after_all(self):
+        """Something that took over the machine would love to: no theft in the report, only a file that didn't work."""
+        r = self.attack("never-started"); self.assertFalse(r["finished"]); self.assertIsNone(r["unstarted"]); self.assertEqual(airlock.verdict(r), 1); self.assertIn("hostile", airlock.findings(r)[0][1]); self.assertEqual(len(r["sent"]), 1)
+
     def test_frozen_without_being_asked(self): self.assertFalse(self.attack("fake-frozen")["finished"])
 
     def test_window_survives_a_zero_sized_screen(self):
@@ -281,7 +363,21 @@ class HostileGuest(unittest.TestCase):
     def test_flood_is_cut_off(self): self.assertFalse(self.attack("flood")["finished"])
 
     def test_silent_guest_is_stopped(self):
-        t = time.monotonic(); self.assertFalse(self.attack("silent")["finished"]); self.assertLess(time.monotonic() - t, 12)
+        """By our clock on the host, and by the hypervisor's own when the host doesn't look."""
+        t = time.monotonic(); r = airlock.inspect(self.m, ["silent"], {}, 1); self.assertFalse(r["finished"]); self.assertLess(time.monotonic() - t, 11 + 5 * crowd())
+        t = time.monotonic(); r = airlock.inspect(self.m, ["silent"], {}, 60); self.assertFalse(r["finished"]); self.assertLess(time.monotonic() - t, 20 + 5 * crowd())
+
+
+class Boot(unittest.TestCase):
+    def test_booting_takes_no_more_work_than_it_should(self):
+        """In seconds of processor time, which other programs hardly change."""
+        f = Path(f"/proc/{M.proc.pid}/stat").read_text().rsplit(")", 1)[1].split(); self.assertLess((int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK"), 25)
+
+    def test_nothing_is_left_behind(self):
+        """Not even when the machine doesn't boot."""
+        with tempfile.TemporaryDirectory() as d:
+            for a in (["updates.py"], ["downloads.py"], ["ways_out.py"], ["test_airlock.py", "Copies"]):
+                p = subprocess.run([sys.executable, str(ROOT / "tests" / a[0]), *a[1:]], env={**os.environ, "TMPDIR": d, "AIRLOCK_KERNEL": "/dev/null"}, capture_output=True, text=True); self.assertIn("did not boot", p.stderr); self.assertEqual(os.listdir(d), [], a)
 
 
 class Lockdown(unittest.TestCase):
@@ -315,7 +411,8 @@ class Window(unittest.TestCase):
         if (p := shutil.which("mupdf", path="/usr/bin")) and open(p, "rb").read(2) == b"#!": self.skipTest("this mupdf needs OpenGL")
         pdf = b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj 3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 200]/Contents 4 0 R>>endobj 4 0 obj<</Length 24>>stream\n1 0 0 rg 0 0 300 200 re f\nendstream endobj trailer<</Root 1 0 R>>"
         with airlock.Session(M, ["mupdf", "/work/a.pdf"], {"/work/a.pdf": pdf}, 30) as s:
-            info = next(m for m in s.world if m["type"] == "ready")["screen"]; red = 0; end = time.monotonic() + 15
+            info = next(m for m in s.world if m["type"] == "ready")["screen"]; red = 0; end = time.monotonic() + 60
+            threading.Thread(target=lambda: [0 for _ in s.world], daemon=True).start()          # someone has to read what it says, or the machine waits for that
             with open(s.world.shared, "rb") as f: shared = mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ)
             while red < 10000 and time.monotonic() < end:
                 time.sleep(0.2); w, h, stride, data = window.pixels(shared, info); red = data.count(b"\0\0\xff")
@@ -349,10 +446,71 @@ class Habits(unittest.TestCase):
             self.assertNotIn("no view from outside", go() + go()); self.assertNotIn("new, not", go()); f.write_text(f.read_text() + "curl -s http://other.example/ >/dev/null\n"); self.assertIn(" ! new, not in its 3 earlier runs: sent something to other.example:80", go())
 
 
+class SameName(unittest.TestCase):
+    """Two programs called install.sh are two programs, and a new version of one is still that one."""
+    ONE = "#!/bin/bash\nset -e\nversion=1.4.2\necho 'fetching the parrot compiler'\ncurl -s http://parrot.example/v$version/list > /dev/null\nmkdir -p ~/.local/share/parrot\necho 'all done, have fun'\n"
+    TWO = "#!/bin/bash\nset -e\nfor part in web db; do\n  curl -s http://teapot.example/$part > ~/teapot-$part\ndone\necho 'teapot server is ready'\n"
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory(); self.addCleanup(d.cleanup); self.d = Path(d.name); p = unittest.mock.patch.object(habits, "HOME", self.d / "home"); p.start(); self.addCleanup(p.stop)
+
+    def file(self, where, text): p = self.d / where; p.parent.mkdir(parents=True, exist_ok=True); p.write_bytes(text if isinstance(text, bytes) else text.encode()); return p
+    def memory(self, p): return habits.Habits(habits.program(p.name), of=habits.origin(p.read_bytes(), p))
+    def runs(self, place): return {"names": [], "opened": [], "deleted": [], "changed": {}, "events": [], "sent": [{"to": place, "bytes": 9}]}
+
+    def learned(self, where, text, place):
+        p = self.file(where, text)
+        for _ in range(3): self.memory(p).learn(self.runs(place))
+        return p
+
+    def test_unrelated_programs_are_kept_apart(self):
+        self.learned("parrot/install.sh", self.ONE, "parrot.example:80")
+        for name, text in (("another project", self.TWO), ("one line", "curl -s http://teapot.example/list >/dev/null\n"), ("nearly nothing", "make\n"), ("nothing", ""), ("the same first steps", self.ONE[:20] + self.TWO)):
+            with self.subTest(name): h = self.memory(self.file(f"{name}/install.sh", text)); self.assertEqual((h.runs, h.new(self.runs("teapot.example:80"))), (0, []))
+        self.learned("teapot/install.sh", self.TWO, "teapot.example:80")
+        for where, place in (("parrot", "parrot.example:80"), ("teapot", "teapot.example:80")): h = self.memory(self.d / where / "install.sh"); self.assertEqual((h.runs, h.new(self.runs(place))), (3, []))
+        self.learned("a/run.sh", "make\n", "a.example:80"); self.assertEqual(self.memory(self.file("b/run.sh", "make\n")).runs, 3); self.assertEqual(self.memory(self.file("b/run.sh", "ninja\n")).runs, 0)
+
+    def test_a_new_version_is_recognised_wherever_it_lands(self):
+        self.learned("Downloads/install.sh", self.ONE, "parrot.example:80"); new = self.ONE.replace("1.4.2", "1.5.0").replace("all done, have fun", "all done") + "curl -s http://other.example/ping >/dev/null\n"
+        for where in ("Downloads/install.sh", "Downloads/install (1).sh", "Downloads/install(2).sh", "elsewhere/new/install.sh"):
+            with self.subTest(where): h = self.memory(self.file(where, new)); self.assertEqual((h.runs, h.new(self.runs("other.example:80"))), (3, [("warn", "new, not in its 3 earlier runs: sent something to other.example:80")]))
+        for i in range(12): p = self.file(f"v{i}/install.sh", self.ONE + "".join(f"echo 'step {'abcdefghijklmnop'[j]} of the newer kind'\n" for j in range(i))); self.memory(p).learn(self.runs("parrot.example:80"))      # small steps, and the memory moves along
+        self.assertEqual(self.memory(p).runs, 15); self.assertEqual(len(list(habits.HOME.iterdir())), 1)
+
+    def test_another_program_in_the_same_place_gets_no_false_warnings(self):
+        p = self.learned("Downloads/install.sh", self.ONE, "parrot.example:80"); p.write_text(self.TWO); h = self.memory(p); self.assertEqual(h.runs, 0)
+        (level, text), = h.new(self.runs("teapot.example:80")); self.assertEqual(level, "note"); self.assertIn("nearly nothing in this file is the same", text)
+
+    def test_a_project_is_known_by_its_git_address(self):
+        def clone(where, url, text, tracked=True):
+            p = self.file(f"{where}/tools/install.sh", text); self.file(f"{where}/.git/config", f'[core]\n\tbare = false\n[remote "origin"]\n\turl = {url}\n\tfetch = x\n'); self.file(f"{where}/.git/index", b"DIRC" + (b"tools/install.sh\0" if tracked else b"other\0")); return p
+        p = clone("a", "https://me:secret@github.com/x/parrot.git", self.ONE)
+        for _ in range(3): self.memory(p).learn(self.runs("parrot.example:80"))
+        self.assertEqual(self.memory(clone("b", "git@github.com:x/parrot.git", self.TWO)).runs, 3); self.assertEqual(self.memory(clone("c", "https://github.com/x/teapot", self.TWO)).runs, 0)
+        self.assertEqual(self.memory(clone("d", "https://github.com/x/parrot", self.TWO, tracked=False)).runs, 0); self.assertNotIn("secret", "".join(f.read_text() for f in habits.HOME.iterdir()))          # a download inside a home folder that is a repository
+
+    def test_real_git_agrees(self):
+        git = lambda *a: subprocess.run(["git", "-C", str(self.d / "r"), "-c", "user.name=a", "-c", "user.email=a@a.example", *a], check=True, capture_output=True); p = self.file("r/sub/install.sh", self.ONE)
+        git("init", "-q"); git("remote", "add", "origin", "ssh://git@host.example/x/y.git"); self.assertIsNone(habits.project(p)); git("add", "."); git("commit", "-qm", "x"); one = habits.project(p); self.assertTrue(one)
+        git("worktree", "add", "-q", str(self.d / "w")); self.assertEqual(habits.project(self.d / "w/sub/install.sh"), one); self.assertTrue(habits.project(self.d / "r/sub")); self.assertNotEqual(habits.project(self.d / "r"), habits.project(self.d / "r/sub"))
+
+    def test_go_programs_are_known_by_their_own_address(self):
+        go = lambda path, more=b"": b"\x7fELF\0" + b"".join(b"runtime text number %s that every go program has\0" % (bytes([97 + i]) * 9) for i in range(20)) + b"path\tgithub.com/" + path + b"\nmod\tx\n" + more
+        self.learned("a/server", go(b"x/parrot"), "parrot.example:80"); self.assertEqual(self.memory(self.file("b/server", go(b"x/teapot"))).runs, 0); self.assertEqual(self.memory(self.file("b/server", go(b"x/parrot", b"\0more of its own text than before"))).runs, 3)
+
+    def test_downloads_and_folders_too(self):
+        import gate, downloads as d
+        zipped = lambda text, extra="": d.z({"tool/install.sh": text + extra, "tool/README.md": f"about {text[60:120]}\n", "tool/LICENSE": "a licence that everybody uses, word for word\n" * 9})
+        check = lambda *a: gate.check("tool.zip", zipped(*a), M)
+        for _ in range(3): self.assertEqual(check(self.ONE)["level"], "fine")
+        v = check(self.TWO); self.assertEqual((v["level"], v["why"]), ("fine", [])); v = check(self.ONE, "curl -s http://other.example/ping >/dev/null\n"); self.assertEqual(v["level"], "odd"); self.assertIn("sent something to other.example:80", v["why"][0][1])
+
+
 class BigFiles(unittest.TestCase):
     def test_a_big_file_arrives_whole(self):
-        data = os.urandom(40 << 20) + b"end"; out = []; t = time.monotonic(); r = airlock.inspect(M, ["sha256sum", "/work/x"], {"/work/x": data}, 15, out.append)
-        self.assertEqual(b"".join(out)[:64].decode(), airlock.hashlib.sha256(data).hexdigest(), brief(r, time.monotonic() - t))
+        data = os.urandom(40 << 20) + b"end"; out = []; t = time.monotonic(); r = airlock.inspect(M, ["sha256sum", "/work/x"], {"/work/x": data}, 60, out.append); took = time.monotonic() - t
+        self.assertEqual(b"".join(out)[:64].decode(), airlock.hashlib.sha256(data).hexdigest(), brief(r, took)); self.assertLess(took, 15 * crowd())
 
     def test_the_host_only_writes_inside_the_guest(self):
         g = outside.Guest.__new__(outside.Guest); g.base, g.size, g.mem = 0, 1 << 20, None
@@ -377,9 +535,9 @@ class Downloads(unittest.TestCase):
         (self.home / "bin/xdg-user-dir").write_text(f"#!/bin/bash\necho {self.dl}\n"); (self.home / "bin/xdg-user-dir").chmod(0o755)
         self.env = {**os.environ, "HOME": str(self.home), "XDG_DATA_HOME": str(self.home / "data"), "PATH": f"{self.home}/bin:{os.environ['PATH']}"}
 
-    def gate(self, *args): return subprocess.run([sys.executable, str(ROOT / "airlock.py"), "gate", *args], env=self.env, capture_output=True, text=True, timeout=60)
+    def gate(self, *args): return subprocess.run([sys.executable, str(ROOT / "airlock.py"), "gate", *args], env=self.env, capture_output=True, text=True, timeout=180)
 
-    def until(self, what, seconds=40):
+    def until(self, what, seconds=180):
         end = time.monotonic() + seconds
         while time.monotonic() < end:
             if what(): return

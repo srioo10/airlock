@@ -2,6 +2,8 @@
 
 Prints one JSON object: notes ("odd": worth a warning by itself, "part": something here can't be checked, "note"), doors (every way to start something in it) and needs (Python packages)."""
 import ast, bz2, gzip, json, lzma, os, re, stat, struct, sys, tarfile, zipfile, zlib
+sys.path.insert(0, "/usr/lib/airlock")
+import habits
 
 FILES, ROOM = 100000, 900 << 20
 PICTURES = (b"\x89PNG", b"\xff\xd8\xff", b"GIF8", b"BM", b"II*\0", b"MM\0*", b"\0\0\1\0", b"8BPS")
@@ -196,6 +198,18 @@ def packages(root):
     return list(dict.fromkeys(found))
 
 
+def marks(root, room=8 << 20):
+    """The fingerprint of everything in here together, to know the next version by. Licences and lists of versions say nothing about whose program it is."""
+    out, names = {}, []
+    for d, dirs, fs in os.walk(root):
+        dirs.sort()
+        for f in sorted(fs):
+            p = os.path.join(d, f); names.append(os.path.relpath(p, root))
+            if room <= 0 or re.search(r"(?i)^(licen[cs]e|copying|notice|authors|code_of_conduct)|\.lock$|-lock\.", f) or os.path.islink(p) or not os.path.isfile(p) or os.path.getsize(p) > 2 << 20 and len(fs) > 1: continue
+            b = head(p, 8 << 20); room -= len(b); out.update(habits.marks(b))
+    return habits.fewest(out or habits.marks("\n".join(names).encode()))
+
+
 def main(path, out="/work/files"):
     os.makedirs(out); left, count, name = [ROOM], [FILES], os.path.basename(path); b = head(path); low = name.lower(); packed = False
     office = b.startswith(b"PK") and re.search(r"\.(do[ct][xm]?|xl[sta][xmb]?|p[po][tsa][xm]?|od[tsp]|epub|jar|apk|xpi|whl)$", low)
@@ -230,7 +244,7 @@ def main(path, out="/work/files"):
     if foreign: note("part" if web or not main else "note", f"has programs this machine can't run ({', '.join(sorted(foreign))})")
     own = {re.sub(r"\.py$", "", x) for d, dirs, fs in os.walk(root) if d.count("/") - root.count("/") < 4 for x in [*dirs, *(f for f in fs if f.endswith(".py"))]}
     if source and (not main or at("Cargo.toml", "go.mod", "pom.xml", "build.gradle", "CMakeLists.txt")): note("part", f"source code that has to be built first ({', '.join(sorted(source))})")
-    print(json.dumps({"root": root, "files": files, "packed": packed, "notes": notes, "doors": doors, "needs": needs, "own": sorted(own)}))
+    print(json.dumps({"root": root, "files": files, "packed": packed, "notes": notes, "doors": doors, "needs": needs, "own": sorted(own), "marks": list(marks(root).items())}))
 
 
 if __name__ == "__main__": main(sys.argv[1])

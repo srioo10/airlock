@@ -4,7 +4,7 @@
 It talks to the host over the second serial port, one JSON object per line. The program under test runs
 as an ordinary user, with a fake home, a fake internet and kernel tracing on.
 """
-import base64, ctypes, fcntl, hashlib, json, mmap, os, re, resource, select, signal, socket, stat, struct, subprocess, sys, tempfile, termios, threading, time, tty
+import base64, ctypes, errno, fcntl, hashlib, json, mmap, os, re, resource, select, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, termios, threading, time, tty
 
 sys.path.insert(0, "/usr/lib/airlock")
 import internet
@@ -263,15 +263,61 @@ def prepare(order):
     order = recv(); reseed(order["seed"]); put_files(order.get("files", {})); return order
 
 
+def lacking(name, cwd, path):
+    """Follow #! lines, the way the kernel and env do, to something that isn't there. Returns its name and whether a file asked for it, or None if nothing is missing."""
+    asked = False
+    for _ in range(5):
+        at = os.path.join(cwd, name) if "/" in name else shutil.which(name, path=path)
+        if not at or not os.path.exists(at): return name, asked
+        if not os.path.isfile(at): return None
+        with open(at, "rb") as f: line = f.read(256).split(b"\n")[0].decode("latin1")
+        if not line.startswith("#!"): return None
+        name, *rest = re.split(r"[ \t]+", line[2:].strip(" \t"), maxsplit=1); asked = True
+        if os.path.basename(name) == "env" and rest and os.path.exists(name):
+            word = (rest[0][2:].split() or [""])[0] if rest[0].startswith("-S") else rest[0]          # with -S it's a list of words, without it the rest of the line is one name
+            if not word or word[0] == "-" or "=" in word or rest[0].startswith("-S") and not re.fullmatch(r"[\w./+-]+", word): return None
+            name = word
+    return None
+
+
+def why_not(argv, cwd, path, e=None):
+    """In plain words, why this can't start. None if nothing we know of is in the way."""
+    name = argv[0]; at = os.path.join(cwd, name)
+    if gone := lacking(name, cwd, path):
+        if not gone[1]: return f"there's no {'file' if '/' in name else 'program'} called {name} in this machine"
+        if gone[0].endswith("\r"): return f"it has Windows line endings, so it asks for a program called {gone[0][:-1]} plus an invisible character. This repairs a file: sed -i 's/\\r$//' FILE"
+        return f"it needs {gone[0]}, which this machine doesn't have"
+    if e is None: return None
+    if os.path.isdir(at): return f"{name} is a folder"
+    if e.errno == errno.ENOEXEC: return f"{name} isn't a kind of program this machine can run"
+    if e.errno == errno.ENOENT and os.path.isfile(at) and (m := re.search(rb"/[\w./+-]+\.so[\w.]*(?=\0)", open(at, "rb").read(4096))): return f"it needs {m[0].decode()}, which this machine doesn't have"
+    return e.strerror or "the system refused"
+
+
+def launch(argv, cwd, env):
+    """Start the program, or tell the host why it can't start. Only this may say that something never started. The kernel stops the new program before its first
+    instruction, and it stays stopped until the host has been told that it started. Whatever it takes over after that, it's too late to take that back."""
+    def trace_me():
+        if libc.ptrace(0, 0, None, None): raise OSError("ptrace")
+    e = None; why = why_not(argv, cwd, env["PATH"])
+    if not why:
+        try: p = subprocess.Popen(argv, cwd=cwd, env=env, user=UID, group=UID, extra_groups=[], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, preexec_fn=trace_me)
+        except OSError as x: why = why_not(argv, cwd, env["PATH"], x)
+    if why: send(type="unstarted", why=why); return None
+    if not os.WIFSTOPPED(os.waitpid(p.pid, 0)[1]): raise RuntimeError("it got away")
+    send(type="started"); termios.tcdrain(wire.fileno())
+    if libc.ptrace(17, p.pid, None, None): raise OSError(ctypes.get_errno(), "ptrace")
+    return p
+
+
 def run(order):
     internet.quiet = order.get("quiet") is True
     before, bait = snapshot_files(), Bait(p for p in order.get("files", {}) if p.startswith(HOME))
     open(f"{TRACE}/trace", "w").close(); open(f"{TRACE}/tracing_on", "w").write("1")
     env = {"HOME": HOME, "USER": "user", "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "TERM": "dumb", "PYTHONUNBUFFERED": "1",
            "DISPLAY": ":0", "XDG_RUNTIME_DIR": "/tmp", **order.get("env", {})}
-    start, deadline = time.monotonic(), order.get("timeout", 20)
-    p = subprocess.Popen(order["argv"], cwd=order.get("cwd") or WORK, env=env, user=UID, group=UID, extra_groups=[], start_new_session=True,
-                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    start, deadline, p = time.monotonic(), order.get("timeout", 20), launch(order["argv"], order.get("cwd") or WORK, env)
+    if not p: return
     os.set_blocking(p.stdout.fileno(), False)
     total, ended, reading, look, got, quiet = 0, None, True, 0, 0, 0          # got: bytes sent out so far; quiet: when that last changed
     while True:
